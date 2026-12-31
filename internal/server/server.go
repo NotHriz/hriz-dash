@@ -276,12 +276,7 @@ func (s *Server) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
-	if !auth.CheckSameOrigin(r) {
-		writeError(w, http.StatusForbidden, "cross-origin request rejected")
-		return
-	}
-	if s.auth.ReadOnly() {
-		writeError(w, http.StatusServiceUnavailable, "controls are disabled (read-only mode)")
+	if !requireSameOrigin(w, r) || !s.requireWritable(w) {
 		return
 	}
 
@@ -312,8 +307,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if !auth.CheckSameOrigin(r) {
-		writeError(w, http.StatusForbidden, "cross-origin request rejected")
+	if !requireSameOrigin(w, r) {
 		return
 	}
 	http.SetCookie(w, s.auth.LogoutCookie())
@@ -321,12 +315,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request) {
-	if !auth.CheckSameOrigin(r) {
-		writeError(w, http.StatusForbidden, "cross-origin request rejected")
-		return
-	}
-	if s.auth.ReadOnly() {
-		writeError(w, http.StatusServiceUnavailable, "controls are disabled (read-only mode)")
+	if !requireSameOrigin(w, r) || !s.requireWritable(w) {
 		return
 	}
 	if !s.auth.IsAuthenticated(r) {
@@ -373,6 +362,22 @@ func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request) {
 		"container": name,
 		"action":    action,
 	})
+}
+
+func requireSameOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if !auth.CheckSameOrigin(r) {
+		writeError(w, http.StatusForbidden, "cross-origin request rejected")
+		return false
+	}
+	return true
+}
+
+func (s *Server) requireWritable(w http.ResponseWriter) bool {
+	if s.auth.ReadOnly() {
+		writeError(w, http.StatusServiceUnavailable, "controls are disabled (read-only mode)")
+		return false
+	}
+	return true
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

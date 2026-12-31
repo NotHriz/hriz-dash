@@ -373,12 +373,16 @@ h1 {
   background: var(--surface-hover);
 }
 
+.card-body,
 .card-link {
-  text-decoration: none;
-  color: inherit;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.card-link {
+  text-decoration: none;
+  color: inherit;
   border-radius: 6px;
 }
 
