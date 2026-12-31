@@ -51,12 +51,17 @@
     return m + "m";
   }
 
-  function setBar(barEl, pct) {
+  function setBar(barEl, pct, mode) {
     const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
     barEl.style.width = clamped.toFixed(1) + "%";
     barEl.classList.remove("fill-warn", "fill-danger");
-    if (clamped >= 90) barEl.classList.add("fill-danger");
-    else if (clamped >= 75) barEl.classList.add("fill-warn");
+    if (mode === "signal") {
+      if (clamped < 25) barEl.classList.add("fill-danger");
+      else if (clamped < 45) barEl.classList.add("fill-warn");
+    } else if (mode !== "plain") {
+      if (clamped >= 90) barEl.classList.add("fill-danger");
+      else if (clamped >= 75) barEl.classList.add("fill-warn");
+    }
   }
 
   function showToast(msg, isError) {
@@ -200,13 +205,12 @@
     } else {
       cardStorage.classList.remove("state-danger");
       badgeStorage.hidden = true;
-      el("lbl-storage").textContent = mounts.length > 1
-        ? "Storage (" + mounts.map((m) => m.path).join(" & ") + ")"
-        : "Storage (" + primaryMount.path + ")";
+      el("lbl-storage").textContent = "Storage";
       el("val-storage").textContent = primaryMount.used_percent.toFixed(0) + "% · " + fmtBytes(primaryMount.free_bytes, true) + " free";
       el("sub-storage").textContent = mounts.map((m) => {
-        if (!m.mounted) return m.path + " Offline";
-        return m.path + " " + m.used_percent.toFixed(0) + "% (" + fmtBytes(m.free_bytes, true) + ")";
+        const label = m.path === "/" ? "/" : m.name;
+        if (!m.mounted) return label + " Offline";
+        return label + " " + m.used_percent.toFixed(0) + "% (" + fmtBytes(m.free_bytes, true).replace(" ", "") + ")";
       }).join(" · ");
       setBar(el("bar-storage"), primaryMount.used_percent);
     }
@@ -261,14 +265,21 @@
     el("sub-net").textContent = subParts.length > 0 ? subParts.join(" · ") : "No network interfaces configured";
 
     let netBar = 0;
-    if (net.primary && net.primary.wifi_quality_pct !== undefined && net.primary.wifi_quality_pct !== null) {
+    let netMode = "signal";
+    if (pwr && pwr.on_battery) {
+      netBar = pwr.battery_percent;
+      netMode = "plain";
+    } else if (net.primary && net.primary.wifi_quality_pct !== undefined && net.primary.wifi_quality_pct !== null) {
       netBar = net.primary.wifi_quality_pct;
+      netMode = "signal";
     } else if (pwr) {
       netBar = pwr.battery_percent;
+      netMode = "signal";
     } else if (net.primary && net.primary.up) {
       netBar = 100;
+      netMode = "plain";
     }
-    setBar(el("bar-net"), netBar);
+    setBar(el("bar-net"), netBar, netMode);
     if (pwr && pwr.on_battery) {
       el("bar-net").classList.add(pwr.battery_percent <= 25 ? "fill-danger" : "fill-warn");
     }
