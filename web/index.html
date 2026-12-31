@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Server Dashboard</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="topbar">
+      <div class="brand">
+        <div class="title-row">
+          <h1 id="host-name">Dashboard</h1>
+          <span id="stream-pill" class="pill pill-connecting" role="status" aria-live="polite">
+            <span class="pill-dot" aria-hidden="true"></span>
+            <span id="stream-text">Connecting...</span>
+          </span>
+        </div>
+        <div class="sub mono" id="host-meta">Loading telemetry...</div>
+      </div>
+      <div class="header-actions">
+        <button id="auth-btn" class="btn" type="button" hidden>Unlock Controls</button>
+      </div>
+    </header>
+
+    <div id="alert-banner" class="alert-banner" role="alert" hidden></div>
+
+    <main>
+      <section class="stats" aria-label="System telemetry">
+        <article class="stat-card" id="card-cpu">
+          <div class="s-top">
+            <div class="s-label">CPU &amp; Temperature</div>
+          </div>
+          <div class="s-val mono" id="val-cpu">--%</div>
+          <div class="s-sub mono" id="sub-cpu">Load -- · --</div>
+          <div class="bar" aria-hidden="true"><div class="fill" id="bar-cpu"></div></div>
+        </article>
+
+        <article class="stat-card" id="card-mem">
+          <div class="s-top">
+            <div class="s-label">Memory</div>
+          </div>
+          <div class="s-val mono" id="val-mem">-- / --</div>
+          <div class="s-sub mono" id="sub-mem">--% used · -- free</div>
+          <div class="bar" aria-hidden="true"><div class="fill" id="bar-mem"></div></div>
+        </article>
+
+        <article class="stat-card" id="card-storage">
+          <div class="s-top">
+            <div class="s-label" id="lbl-storage">Storage</div>
+            <span class="badge badge-danger" id="badge-storage" hidden>UNMOUNTED</span>
+          </div>
+          <div class="s-val mono" id="val-storage">--</div>
+          <div class="s-sub mono" id="sub-storage">Checking mounts...</div>
+          <div class="bar" aria-hidden="true"><div class="fill" id="bar-storage"></div></div>
+        </article>
+
+        <article class="stat-card" id="card-net">
+          <div class="s-top">
+            <div class="s-label" id="lbl-net">Network &amp; Power</div>
+            <span class="badge badge-warn" id="badge-power" hidden>ON BATTERY</span>
+          </div>
+          <div class="s-val mono" id="val-net">--</div>
+          <div class="s-sub mono" id="sub-net">--</div>
+          <div class="bar" aria-hidden="true"><div class="fill" id="bar-net"></div></div>
+        </article>
+      </section>
+
+      <div id="docker-banner" class="alert-banner alert-warn" role="alert" hidden></div>
+
+      <div id="services-root" aria-live="off"></div>
+    </main>
+  </div>
+
+  <!-- Unlock Controls Modal -->
+  <dialog id="login-modal" class="modal" aria-labelledby="login-title">
+    <form id="login-form" method="dialog" novalidate>
+      <h2 id="login-title" class="modal-title">Unlock Container Controls</h2>
+      <p class="modal-desc">Enter your dashboard password or PIN to enable Start, Stop, and Restart actions for 30 days on this browser.</p>
+      <label class="field-label" for="login-password">Password / PIN</label>
+      <input id="login-password" name="password" type="password" autocomplete="current-password" required class="input" placeholder="Enter password or PIN">
+      <div id="login-error" class="form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button id="login-cancel" class="btn" type="button">Cancel</button>
+        <button id="login-submit" class="btn btn-primary" type="submit">Unlock</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Container Action Confirmation Modal -->
+  <dialog id="confirm-modal" class="modal" aria-labelledby="confirm-title">
+    <form id="confirm-form" method="dialog">
+      <h2 id="confirm-title" class="modal-title">Confirm Action</h2>
+      <p id="confirm-desc" class="modal-desc"></p>
+      <div id="confirm-error" class="form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button id="confirm-cancel" class="btn" type="button">Cancel</button>
+        <button id="confirm-submit" class="btn btn-danger" type="submit">Confirm</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
