@@ -1,0 +1,22 @@
+# Binaries & build artifacts
+/hriz-dash
+/hriz-dash.exe
+/bin/
+/dist/
+*.test
+*.out
+coverage.txt
+
+# Local configuration & secrets
+.env
+.env.*
+!.env.example
+config.toml
+compose.yml
+docker-compose.yml
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
