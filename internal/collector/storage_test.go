@@ -2,6 +2,7 @@ package collector
 
 import (
 	"math"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -14,6 +15,9 @@ func TestStorageCollectorMountedAndUnmountedGuard(t *testing.T) {
 	dir := t.TempDir()
 	procRoot := filepath.Join(dir, "proc")
 	hostRoot := filepath.Join(dir, "hostroot")
+	if err := os.MkdirAll(hostRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	writeFixture(t, procRoot, "1/mounts",
 		"/dev/sda2 / ext4 rw,relatime 0 0\n"+
@@ -113,6 +117,9 @@ func TestStorageCollectorTimeoutOnHungDrive(t *testing.T) {
 	dir := t.TempDir()
 	procRoot := filepath.Join(dir, "proc")
 	hostRoot := filepath.Join(dir, "hostroot")
+	if err := os.MkdirAll(hostRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
 	writeFixture(t, procRoot, "1/mounts", "/dev/sdb1 /mnt/hung ext4 rw 0 0\n")
 

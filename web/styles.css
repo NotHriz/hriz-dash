@@ -440,14 +440,6 @@ h1 {
   flex-shrink: 0;
 }
 
-.c-meta {
-  font-size: 12px;
-  color: var(--text-subtle);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 /* Unlocked Container Controls */
 .c-controls {
   display: flex;

@@ -137,11 +137,7 @@ func (s *Server) routes() {
 	if s.staticFS != nil {
 		fileServer := http.FileServer(http.FS(s.staticFS))
 		s.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/" || strings.HasSuffix(r.URL.Path, ".html") {
-				w.Header().Set("Cache-Control", "no-cache")
-			} else {
-				w.Header().Set("Cache-Control", "public, max-age=300")
-			}
+			w.Header().Set("Cache-Control", "no-cache")
 			fileServer.ServeHTTP(w, r)
 		})
 	}
@@ -339,6 +335,10 @@ func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" || strings.Contains(name, "/") {
+		writeError(w, http.StatusBadRequest, "invalid container name")
+		return
+	}
 	action := strings.TrimSpace(r.PathValue("action"))
 	switch action {
 	case "start", "stop", "restart":

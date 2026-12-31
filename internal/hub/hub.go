@@ -19,11 +19,12 @@ type Hub struct {
 	interval  time.Duration
 	heartbeat time.Duration
 
-	mu     sync.Mutex
-	subs   map[chan Message]struct{}
-	latest []byte
-	cancel context.CancelFunc
-	done   chan struct{}
+	mu      sync.Mutex
+	subs    map[chan Message]struct{}
+	latest  []byte
+	cancel  context.CancelFunc
+	done    chan struct{}
+	stopped bool
 }
 
 // New creates a Hub that polls collect every interval while at least one client is subscribed.
@@ -55,6 +56,11 @@ func (h *Hub) Subscribe() (<-chan Message, func()) {
 	ch := make(chan Message, 4)
 
 	h.mu.Lock()
+	if h.stopped {
+		close(ch)
+		h.mu.Unlock()
+		return ch, func() {}
+	}
 	h.subs[ch] = struct{}{}
 	if len(h.subs) == 1 {
 		ctx, cancel := context.WithCancel(context.Background())
@@ -74,8 +80,10 @@ func (h *Hub) Subscribe() (<-chan Message, func()) {
 	unsub := func() {
 		once.Do(func() {
 			h.mu.Lock()
-			delete(h.subs, ch)
-			close(ch)
+			if _, ok := h.subs[ch]; ok {
+				delete(h.subs, ch)
+				close(ch)
+			}
 			var cancel context.CancelFunc
 			var done chan struct{}
 			if len(h.subs) == 0 && h.cancel != nil {
@@ -96,9 +104,15 @@ func (h *Hub) Subscribe() (<-chan Message, func()) {
 	return ch, unsub
 }
 
-// Stop cancels any active polling loop (e.g., on graceful server shutdown).
+// Stop cancels any active polling loop and closes all subscriber channels so graceful shutdown
+// does not block waiting for open SSE connections.
 func (h *Hub) Stop() {
 	h.mu.Lock()
+	h.stopped = true
+	for ch := range h.subs {
+		delete(h.subs, ch)
+		close(ch)
+	}
 	cancel := h.cancel
 	done := h.done
 	h.cancel = nil

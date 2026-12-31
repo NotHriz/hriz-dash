@@ -6,6 +6,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -52,18 +53,15 @@ type StorageCollector struct {
 	mounts   []config.MountConfig
 	statfs   StatfsFunc
 	timeout  time.Duration
+
+	mu       sync.Mutex
+	inflight map[string]bool
 }
 
 // NewStorageCollector initializes a StorageCollector with safe defaults.
 func NewStorageCollector(opts StorageOptions) *StorageCollector {
-	procRoot := opts.ProcRoot
-	if procRoot == "" {
-		procRoot = resolveRoot("/host/proc", "/proc")
-	}
-	hostRoot := opts.HostRoot
-	if hostRoot == "" {
-		hostRoot = resolveRoot("/host/root", "/")
-	}
+	procRoot := resolveRoot(opts.ProcRoot, "/proc")
+	hostRoot := resolveRoot(opts.HostRoot, "/")
 	fn := opts.Statfs
 	if fn == nil {
 		fn = linuxStatfs
@@ -78,6 +76,7 @@ func NewStorageCollector(opts StorageOptions) *StorageCollector {
 		mounts:   opts.Mounts,
 		statfs:   fn,
 		timeout:  timeout,
+		inflight: make(map[string]bool),
 	}
 }
 
@@ -162,6 +161,14 @@ func (sc *StorageCollector) Collect() []MountMetrics {
 }
 
 func (sc *StorageCollector) statfsWithTimeout(target string) (FSStats, error) {
+	sc.mu.Lock()
+	if sc.inflight[target] {
+		sc.mu.Unlock()
+		return FSStats{}, errors.New("statfs still in progress (mount hung)")
+	}
+	sc.inflight[target] = true
+	sc.mu.Unlock()
+
 	type res struct {
 		fs  FSStats
 		err error
@@ -169,6 +176,9 @@ func (sc *StorageCollector) statfsWithTimeout(target string) (FSStats, error) {
 	ch := make(chan res, 1)
 	go func() {
 		fs, err := sc.statfs(target)
+		sc.mu.Lock()
+		delete(sc.inflight, target)
+		sc.mu.Unlock()
 		ch <- res{fs: fs, err: err}
 	}()
 

@@ -202,8 +202,18 @@
       badgeStorage.hidden = false;
       setBar(el("bar-storage"), 100);
       el("bar-storage").classList.add("fill-danger");
+    } else if (!primaryMount.mounted) {
+      el("lbl-storage").textContent = "Storage (" + primaryMount.path + ")";
+      el("val-storage").textContent = "OFFLINE";
+      el("sub-storage").textContent = primaryMount.error ? primaryMount.error : primaryMount.name + " unavailable";
+      cardStorage.classList.add("state-danger");
+      badgeStorage.textContent = "OFFLINE";
+      badgeStorage.hidden = false;
+      setBar(el("bar-storage"), 100);
+      el("bar-storage").classList.add("fill-danger");
     } else {
       cardStorage.classList.remove("state-danger");
+      badgeStorage.textContent = "UNMOUNTED";
       badgeStorage.hidden = true;
       el("lbl-storage").textContent = "Storage";
       el("val-storage").textContent = primaryMount.used_percent.toFixed(0) + "% · " + fmtBytes(primaryMount.free_bytes, true) + " free";
@@ -505,7 +515,6 @@
       action === "stop"
         ? "This will stop container \"" + containerName + "\" until you start it again."
         : "This will briefly interrupt service while container \"" + containerName + "\" restarts.";
-    el("confirm-error").hidden = true;
     el("confirm-submit").textContent = action === "stop" ? "Stop Container" : "Restart Container";
     el("confirm-modal").showModal();
   }
@@ -567,8 +576,15 @@
   el("auth-btn").addEventListener("click", async () => {
     if (state.authenticated) {
       try {
-        await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
-      } catch (_) {}
+        const resp = await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+        if (!resp.ok) {
+          showToast("Failed to lock controls (HTTP " + resp.status + ")", true);
+          return;
+        }
+      } catch (_) {
+        showToast("Network error locking controls", true);
+        return;
+      }
       state.authenticated = false;
       updateAuthButton();
       if (state.snap) renderServices(state.snap);

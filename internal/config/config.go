@@ -164,7 +164,7 @@ func (c *Config) validateAndNormalize() error {
 		s := &c.Services[i]
 		s.Name = strings.TrimSpace(s.Name)
 		s.Group = strings.TrimSpace(s.Group)
-		s.Container = strings.TrimSpace(s.Container)
+		s.Container = strings.TrimPrefix(strings.TrimSpace(s.Container), "/")
 		s.URL = strings.TrimSpace(s.URL)
 		s.Tag = strings.TrimSpace(s.Tag)
 

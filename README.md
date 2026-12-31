@@ -24,9 +24,10 @@ Ultra-lightweight single-binary Go dashboard for self-hosted Docker servers. Str
 
    ```sh
    docker compose build
-   docker compose run --rm --entrypoint /hriz-dash hriz-dash hash-password > .env
-   chmod 600 .env
+   docker compose run --rm -T --entrypoint /hriz-dash hriz-dash hash-password
    ```
+
+   Enter your password/PIN (or pipe it with `printf '%s\n' "$PW" | ...`) and copy the two printed `DASH_*` lines into `.env`, then run `chmod 600 .env`. Avoid redirecting stdout directly on an interactive TTY (`> .env`), since the prompt text would be mixed in.
 
    Both generated values are `$`-free (`pbkdf2-sha256:210000:<salt-b64url>:<hash-b64url>`) so Docker Compose `env_file` parsing never truncates them.
 

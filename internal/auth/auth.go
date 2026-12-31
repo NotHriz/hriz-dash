@@ -203,7 +203,6 @@ func (m *Manager) Login(r *http.Request, password string) (*http.Cookie, error) 
 
 	dk, err := pbkdf2.Key(sha256.New, password, m.hash.salt, m.hash.iterations, len(m.hash.key))
 	if err != nil || subtle.ConstantTimeCompare(dk, m.hash.key) != 1 {
-		m.recordFailure(ip)
 		return nil, ErrInvalidPassword
 	}
 
@@ -303,19 +302,6 @@ func (m *Manager) sign(payload string) []byte {
 func (m *Manager) allowAttempt(ip string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cutoff := m.now().Add(-m.rateWin)
-	list := pruneTimes(m.attempts[ip], cutoff)
-	if len(list) == 0 {
-		delete(m.attempts, ip)
-		return true
-	}
-	m.attempts[ip] = list
-	return len(list) < m.rateMax
-}
-
-func (m *Manager) recordFailure(ip string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	now := m.now()
 	cutoff := now.Add(-m.rateWin)
 	if len(m.attempts) >= maxRateBucket {
@@ -332,7 +318,13 @@ func (m *Manager) recordFailure(ip string) {
 		}
 	}
 	list := pruneTimes(m.attempts[ip], cutoff)
+	if len(list) >= m.rateMax {
+		m.attempts[ip] = list
+		return false
+	}
+	// Record attempt atomically before PBKDF2 runs to prevent concurrent burst bypass.
 	m.attempts[ip] = append(list, now)
+	return true
 }
 
 func (m *Manager) clearFailures(ip string) {

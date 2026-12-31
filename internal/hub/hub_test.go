@@ -99,3 +99,40 @@ func TestHubSlowClientDoesNotBlock(t *testing.T) {
 		}
 	}
 }
+
+func TestHubStopClosesActiveSubscribers(t *testing.T) {
+	h := New(func(ctx context.Context) []byte {
+		return []byte(`{"ok":true}`)
+	}, 20*time.Millisecond, time.Second)
+
+	ch, unsub := h.Subscribe()
+	defer unsub()
+
+	// Drain initial message if already sent.
+	select {
+	case <-ch:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("expected initial snapshot")
+	}
+
+	h.Stop()
+
+	// Channel must be closed promptly after Stop.
+	deadline := time.After(200 * time.Millisecond)
+	for {
+		select {
+		case _, open := <-ch:
+			if !open {
+				// Subscribe after Stop must return an already-closed channel.
+				chAfter, unsubAfter := h.Subscribe()
+				defer unsubAfter()
+				if _, openAfter := <-chAfter; openAfter {
+					t.Fatal("expected closed channel when subscribing after Stop")
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("subscriber channel stayed open after Hub.Stop()")
+		}
+	}
+}

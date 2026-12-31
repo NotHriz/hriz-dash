@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -226,6 +227,18 @@ func TestServerAuthCSRFAndActionGuards(t *testing.T) {
 		t.Fatalf("allow_actions=false stop = %d, want 403", r.StatusCode)
 	}
 
+	// URL-encoded leading slash (%2F) must not bypass allow_actions = false.
+	fd.lastName = ""
+	fd.lastAction = ""
+	r = post("/api/containers/%2Fcloudflared/stop", ts.URL, "", sessionCookie)
+	r.Body.Close()
+	if r.StatusCode != http.StatusBadRequest && r.StatusCode != http.StatusForbidden {
+		t.Fatalf("encoded slash bypass = %d, want 400 or 403", r.StatusCode)
+	}
+	if fd.lastName != "" {
+		t.Fatalf("docker Action should not have been called, got (%q, %q)", fd.lastName, fd.lastAction)
+	}
+
 	// Happy-path restart dispatches to Docker.
 	r = post("/api/containers/jellyfin/restart", ts.URL, "", sessionCookie)
 	r.Body.Close()
@@ -272,5 +285,62 @@ func TestServerReadOnlyReturns503(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("read-only login = %d, want 503", resp.StatusCode)
+	}
+}
+
+func TestServerSSEEventsStream(t *testing.T) {
+	fd := &fakeDocker{
+		containers: []collector.ContainerMetrics{
+			{Name: "jellyfin", State: "running", Status: "Up 1h", StatsOK: true},
+		},
+	}
+	srv, ts := newTestServer(t, "", "", fd)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/events", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/events: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	var dataLine string
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.HasPrefix(line, "data: ") {
+			dataLine = strings.TrimPrefix(line, "data: ")
+			break
+		}
+	}
+	if dataLine == "" {
+		t.Fatalf("did not receive SSE data frame (err=%v)", scanner.Err())
+	}
+
+	var snap Snapshot
+	if err := json.Unmarshal([]byte(dataLine), &snap); err != nil {
+		t.Fatalf("invalid SSE snapshot JSON: %v", err)
+	}
+	if snap.Host.Hostname != "test-host" {
+		t.Errorf("SSE Hostname = %q, want test-host", snap.Host.Hostname)
+	}
+
+	// Stopping the server hub closes active SSE streams promptly.
+	srv.Stop()
+	done := make(chan struct{})
+	go func() {
+		for scanner.Scan() {
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("SSE stream did not close promptly on hub.Stop()")
 	}
 }
