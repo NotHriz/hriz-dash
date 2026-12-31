@@ -255,23 +255,17 @@ func (m *Manager) IsAuthenticated(r *http.Request) bool {
 // CheckSameOrigin enforces Origin or Referer matching r.Host to defend against CSRF.
 func CheckSameOrigin(r *http.Request) bool {
 	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		if origin == "null" {
-			return false
-		}
-		u, err := url.Parse(origin)
-		if err != nil || u.Host == "" {
-			return false
-		}
-		return strings.EqualFold(u.Host, r.Host)
+		return origin != "null" && urlHostMatches(origin, r.Host)
 	}
 	if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
-		u, err := url.Parse(referer)
-		if err != nil || u.Host == "" {
-			return false
-		}
-		return strings.EqualFold(u.Host, r.Host)
+		return urlHostMatches(referer, r.Host)
 	}
 	return false
+}
+
+func urlHostMatches(rawURL, host string) bool {
+	u, err := url.Parse(rawURL)
+	return err == nil && u.Host != "" && strings.EqualFold(u.Host, host)
 }
 
 func (m *Manager) makeCookie() (*http.Cookie, error) {

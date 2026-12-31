@@ -58,10 +58,8 @@ type cpuSample struct {
 
 // DockerClient communicates with the Docker Engine API over a Unix domain socket.
 type DockerClient struct {
-	socketPath    string
 	selfContainer string
 	hostname      string
-	mountInfoPath string
 	selfID        string
 	statsTimeout  time.Duration
 	actionTimeout time.Duration
@@ -111,10 +109,8 @@ func NewDockerClient(opts DockerOptions) *DockerClient {
 	}
 
 	return &DockerClient{
-		socketPath:    socketPath,
 		selfContainer: strings.TrimPrefix(selfName, "/"),
 		hostname:      strings.ToLower(hostname),
-		mountInfoPath: mountInfoPath,
 		selfID:        detectSelfIDFromMountInfo(mountInfoPath),
 		statsTimeout:  statsTimeout,
 		actionTimeout: actionTimeout,

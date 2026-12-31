@@ -154,24 +154,23 @@
     }
   }
 
-  function renderTelemetry(snap) {
-    const host = snap.host || {};
-
-    // CPU & Temperature
+  function renderCPUCard(host) {
     const cpuPct = Number(host.cpu_percent) || 0;
     const cpuParts = [cpuPct.toFixed(0) + "%"];
     if (host.cpu_temp_c !== null && host.cpu_temp_c !== undefined) {
       cpuParts.push(Math.round(host.cpu_temp_c) + "°C");
     }
     el("val-cpu").textContent = cpuParts.join(" · ");
+
     const cpuSub = ["Load " + (Number(host.load_1) || 0).toFixed(2)];
     if (host.fan_rpm !== null && host.fan_rpm !== undefined) {
       cpuSub.push("Fan " + Number(host.fan_rpm).toLocaleString() + " RPM");
     }
     el("sub-cpu").textContent = cpuSub.join(" · ");
     setBar(el("bar-cpu"), cpuPct);
+  }
 
-    // Memory
+  function renderMemCard(host) {
     const memTotal = host.mem_total_bytes || 0;
     const memUsed = host.mem_used_bytes || 0;
     const memAvail = host.mem_avail_bytes || 0;
@@ -179,14 +178,22 @@
     el("val-mem").textContent = fmtBytes(memUsed, false) + " / " + fmtBytes(memTotal, false);
     el("sub-mem").textContent = memPct.toFixed(0) + "% used · " + fmtBytes(memAvail, false) + " free";
     setBar(el("bar-mem"), memPct);
+  }
 
-    // Storage
-    const mounts = snap.mounts || [];
+  function setStorageAlert(path, headline, detail, badgeText) {
+    el("lbl-storage").textContent = "Storage (" + path + ")";
+    el("val-storage").textContent = headline;
+    el("sub-storage").textContent = detail;
+    el("card-storage").classList.add("state-danger");
+    el("badge-storage").textContent = badgeText;
+    el("badge-storage").hidden = false;
+    setBar(el("bar-storage"), 100);
+    el("bar-storage").classList.add("fill-danger");
+  }
+
+  function renderStorageCard(mounts) {
     const cardStorage = el("card-storage");
     const badgeStorage = el("badge-storage");
-    const primaryMount = mounts.find((m) => m.require_mount) || mounts[0];
-    const unmounted = mounts.find((m) => m.require_mount && !m.mounted);
-
     if (mounts.length === 0) {
       el("lbl-storage").textContent = "Storage";
       el("val-storage").textContent = "None configured";
@@ -194,38 +201,35 @@
       setBar(el("bar-storage"), 0);
       cardStorage.classList.remove("state-danger");
       badgeStorage.hidden = true;
-    } else if (unmounted) {
-      el("lbl-storage").textContent = "Storage (" + unmounted.path + ")";
-      el("val-storage").textContent = "UNMOUNTED";
-      el("sub-storage").textContent = unmounted.error ? unmounted.error : unmounted.name + " disconnected";
-      cardStorage.classList.add("state-danger");
-      badgeStorage.hidden = false;
-      setBar(el("bar-storage"), 100);
-      el("bar-storage").classList.add("fill-danger");
-    } else if (!primaryMount.mounted) {
-      el("lbl-storage").textContent = "Storage (" + primaryMount.path + ")";
-      el("val-storage").textContent = "OFFLINE";
-      el("sub-storage").textContent = primaryMount.error ? primaryMount.error : primaryMount.name + " unavailable";
-      cardStorage.classList.add("state-danger");
-      badgeStorage.textContent = "OFFLINE";
-      badgeStorage.hidden = false;
-      setBar(el("bar-storage"), 100);
-      el("bar-storage").classList.add("fill-danger");
-    } else {
-      cardStorage.classList.remove("state-danger");
-      badgeStorage.textContent = "UNMOUNTED";
-      badgeStorage.hidden = true;
-      el("lbl-storage").textContent = "Storage";
-      el("val-storage").textContent = primaryMount.used_percent.toFixed(0) + "% · " + fmtBytes(primaryMount.free_bytes, true) + " free";
-      el("sub-storage").textContent = mounts.map((m) => {
-        const label = m.path === "/" ? "/" : m.name;
-        if (!m.mounted) return label + " Offline";
-        return label + " " + m.used_percent.toFixed(0) + "% (" + fmtBytes(m.free_bytes, true).replace(" ", "") + ")";
-      }).join(" · ");
-      setBar(el("bar-storage"), primaryMount.used_percent);
+      return;
     }
 
-    // Network & Power
+    const unmounted = mounts.find((m) => m.require_mount && !m.mounted);
+    if (unmounted) {
+      setStorageAlert(unmounted.path, "UNMOUNTED", unmounted.error || (unmounted.name + " disconnected"), "UNMOUNTED");
+      return;
+    }
+
+    const primaryMount = mounts.find((m) => m.require_mount) || mounts[0];
+    if (!primaryMount.mounted) {
+      setStorageAlert(primaryMount.path, "OFFLINE", primaryMount.error || (primaryMount.name + " unavailable"), "OFFLINE");
+      return;
+    }
+
+    cardStorage.classList.remove("state-danger");
+    badgeStorage.textContent = "UNMOUNTED";
+    badgeStorage.hidden = true;
+    el("lbl-storage").textContent = "Storage";
+    el("val-storage").textContent = primaryMount.used_percent.toFixed(0) + "% · " + fmtBytes(primaryMount.free_bytes, true) + " free";
+    el("sub-storage").textContent = mounts.map((m) => {
+      const label = m.path === "/" ? "/" : m.name;
+      if (!m.mounted) return label + " Offline";
+      return label + " " + m.used_percent.toFixed(0) + "% (" + fmtBytes(m.free_bytes, true).replace(" ", "") + ")";
+    }).join(" · ");
+    setBar(el("bar-storage"), primaryMount.used_percent);
+  }
+
+  function renderNetworkCard(host) {
     const cardNet = el("card-net");
     const badgePower = el("badge-power");
     const net = host.network || {};
@@ -237,11 +241,12 @@
 
     if (pwr) {
       if (pwr.on_battery) {
+        const critical = pwr.battery_percent <= 25;
         topParts.push("BAT " + pwr.battery_percent + "%");
         badgePower.hidden = false;
         badgePower.textContent = "ON BATTERY";
-        badgePower.className = pwr.battery_percent <= 25 ? "badge badge-danger" : "badge badge-warn";
-        cardNet.classList.add(pwr.battery_percent <= 25 ? "state-danger" : "state-warn");
+        badgePower.className = critical ? "badge badge-danger" : "badge badge-warn";
+        cardNet.classList.add(critical ? "state-danger" : "state-warn");
       } else {
         topParts.push("AC " + pwr.battery_percent + "%");
       }
@@ -255,22 +260,17 @@
     el("lbl-net").textContent = pwr ? "Network & Power" : "Network";
     el("val-net").textContent = topParts.length > 0 ? topParts.join(" · ") : "No iface";
 
+    const activeIface = net.primary || net.vpn;
     const subParts = [];
-    if (net.primary) {
+    if (activeIface) {
       subParts.push(
-        net.primary.name +
-        " ↓" + fmtRate(net.primary.rx_bytes_per_sec) +
-        " ↑" + fmtRate(net.primary.tx_bytes_per_sec)
+        activeIface.name +
+        " ↓" + fmtRate(activeIface.rx_bytes_per_sec) +
+        " ↑" + fmtRate(activeIface.tx_bytes_per_sec)
       );
-      if (net.primary.wifi_dbm !== undefined && net.primary.wifi_dbm !== null) {
+      if (net.primary && net.primary.wifi_dbm !== undefined && net.primary.wifi_dbm !== null) {
         subParts.push(net.primary.wifi_dbm + " dBm");
       }
-    } else if (net.vpn) {
-      subParts.push(
-        net.vpn.name +
-        " ↓" + fmtRate(net.vpn.rx_bytes_per_sec) +
-        " ↑" + fmtRate(net.vpn.tx_bytes_per_sec)
-      );
     }
     el("sub-net").textContent = subParts.length > 0 ? subParts.join(" · ") : "No network interfaces configured";
 
@@ -281,10 +281,8 @@
       netMode = "plain";
     } else if (net.primary && net.primary.wifi_quality_pct !== undefined && net.primary.wifi_quality_pct !== null) {
       netBar = net.primary.wifi_quality_pct;
-      netMode = "signal";
     } else if (pwr) {
       netBar = pwr.battery_percent;
-      netMode = "signal";
     } else if (net.primary && net.primary.up) {
       netBar = 100;
       netMode = "plain";
@@ -293,6 +291,14 @@
     if (pwr && pwr.on_battery) {
       el("bar-net").classList.add(pwr.battery_percent <= 25 ? "fill-danger" : "fill-warn");
     }
+  }
+
+  function renderTelemetry(snap) {
+    const host = snap.host || {};
+    renderCPUCard(host);
+    renderMemCard(host);
+    renderStorageCard(snap.mounts || []);
+    renderNetworkCard(host);
   }
 
   function makeCard(item, isOther) {
@@ -319,9 +325,7 @@
       inner.target = "_blank";
       inner.rel = "noopener noreferrer";
     } else {
-      inner.style.display = "flex";
-      inner.style.flexDirection = "column";
-      inner.style.gap = "10px";
+      inner.className = "card-body";
     }
 
     const top = document.createElement("div");
@@ -408,6 +412,24 @@
     return b;
   }
 
+  function appendServiceSection(root, title, items, isOther) {
+    if (items.length === 0) return;
+    const sec = document.createElement("section");
+    sec.className = "sec";
+    const h = document.createElement("h2");
+    h.className = "sec-h";
+    h.textContent = title;
+    sec.appendChild(h);
+
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    for (const item of items) {
+      grid.appendChild(makeCard(item, isOther));
+    }
+    sec.appendChild(grid);
+    root.appendChild(sec);
+  }
+
   function renderServices(snap) {
     const root = el("services-root");
     const active = document.activeElement;
@@ -423,44 +445,10 @@
 
     const groups = snap.groups || [];
     const services = snap.services || [];
-
     for (const group of groups) {
-      const items = services.filter((s) => s.group === group);
-      if (items.length === 0) continue;
-
-      const sec = document.createElement("section");
-      sec.className = "sec";
-      const h = document.createElement("h2");
-      h.className = "sec-h";
-      h.textContent = group;
-      sec.appendChild(h);
-
-      const grid = document.createElement("div");
-      grid.className = "grid";
-      for (const item of items) {
-        grid.appendChild(makeCard(item, false));
-      }
-      sec.appendChild(grid);
-      root.appendChild(sec);
+      appendServiceSection(root, group, services.filter((s) => s.group === group), false);
     }
-
-    const other = snap.other || [];
-    if (other.length > 0) {
-      const sec = document.createElement("section");
-      sec.className = "sec";
-      const h = document.createElement("h2");
-      h.className = "sec-h";
-      h.textContent = "Other Containers";
-      sec.appendChild(h);
-
-      const grid = document.createElement("div");
-      grid.className = "grid";
-      for (const item of other) {
-        grid.appendChild(makeCard(item, true));
-      }
-      sec.appendChild(grid);
-      root.appendChild(sec);
-    }
+    appendServiceSection(root, "Other Containers", snap.other || [], true);
 
     if (focusKey) {
       let restore = null;
