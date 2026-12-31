@@ -1,0 +1,172 @@
+package hub
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// Message represents a single SSE frame sent to subscribed clients.
+type Message struct {
+	Data      []byte
+	Keepalive bool
+}
+
+// Hub broadcasts periodic JSON snapshots over SSE with strict 0<->1 idle polling lifecycle.
+// When zero clients are connected, the collector ticker is stopped completely.
+type Hub struct {
+	collect   func(ctx context.Context) []byte
+	interval  time.Duration
+	heartbeat time.Duration
+
+	mu     sync.Mutex
+	subs   map[chan Message]struct{}
+	latest []byte
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// New creates a Hub that polls collect every interval while at least one client is subscribed.
+func New(collect func(ctx context.Context) []byte, interval, heartbeat time.Duration) *Hub {
+	if interval <= 0 {
+		interval = 2500 * time.Millisecond
+	}
+	if heartbeat <= 0 {
+		heartbeat = 15 * time.Second
+	}
+	return &Hub{
+		collect:   collect,
+		interval:  interval,
+		heartbeat: heartbeat,
+		subs:      make(map[chan Message]struct{}),
+	}
+}
+
+// SubscriberCount returns the number of active SSE clients.
+func (h *Hub) SubscriberCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs)
+}
+
+// Subscribe registers a new client channel and starts polling if this is the first subscriber.
+// The caller MUST invoke the returned unsubscribe function when the client disconnects.
+func (h *Hub) Subscribe() (<-chan Message, func()) {
+	ch := make(chan Message, 4)
+
+	h.mu.Lock()
+	h.subs[ch] = struct{}{}
+	if len(h.subs) == 1 {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		h.cancel = cancel
+		h.done = done
+		go h.run(ctx, done)
+	} else if len(h.latest) > 0 {
+		select {
+		case ch <- Message{Data: h.latest}:
+		default:
+		}
+	}
+	h.mu.Unlock()
+
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			h.mu.Lock()
+			delete(h.subs, ch)
+			close(ch)
+			var cancel context.CancelFunc
+			var done chan struct{}
+			if len(h.subs) == 0 && h.cancel != nil {
+				cancel = h.cancel
+				done = h.done
+				h.cancel = nil
+				h.done = nil
+				h.latest = nil
+			}
+			h.mu.Unlock()
+
+			if cancel != nil {
+				cancel()
+				<-done
+			}
+		})
+	}
+	return ch, unsub
+}
+
+// Stop cancels any active polling loop (e.g., on graceful server shutdown).
+func (h *Hub) Stop() {
+	h.mu.Lock()
+	cancel := h.cancel
+	done := h.done
+	h.cancel = nil
+	h.done = nil
+	h.latest = nil
+	h.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+		<-done
+	}
+}
+
+func (h *Hub) run(ctx context.Context, done chan struct{}) {
+	defer close(done)
+
+	// Send an initial snapshot immediately on 0 -> 1 transition.
+	h.tick(ctx)
+
+	ticker := time.NewTicker(h.interval)
+	defer ticker.Stop()
+
+	hbTicker := time.NewTicker(h.heartbeat)
+	defer hbTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			h.tick(ctx)
+		case <-hbTicker.C:
+			h.broadcast(Message{Keepalive: true})
+		}
+	}
+}
+
+func (h *Hub) tick(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	data := h.collect(ctx)
+	if ctx.Err() != nil || len(data) == 0 {
+		return
+	}
+	h.mu.Lock()
+	if len(h.subs) == 0 {
+		h.mu.Unlock()
+		return
+	}
+	h.latest = data
+	for ch := range h.subs {
+		select {
+		case ch <- Message{Data: data}:
+		default:
+			// Non-blocking drop keeps slow clients from stalling other subscribers.
+		}
+	}
+	h.mu.Unlock()
+}
+
+func (h *Hub) broadcast(msg Message) {
+	h.mu.Lock()
+	for ch := range h.subs {
+		select {
+		case ch <- msg:
+		default:
+		}
+	}
+	h.mu.Unlock()
+}
