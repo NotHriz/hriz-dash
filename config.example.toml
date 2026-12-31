@@ -1,0 +1,66 @@
+# hriz-dash example configuration
+# Copy to config.toml and edit to match your host.
+
+groups = ["Media", "Web", "Games"]
+
+[server]
+listen = ":8080"
+# Optional override for /host/root/etc/hostname
+# display_name = "home-server"
+poll_interval_ms = 2500
+host_proc = "/host/proc"
+host_sys = "/host/sys"
+host_root = "/host/root"
+docker_socket = "/var/run/docker.sock"
+
+[network]
+primary_iface = "wlan0"
+vpn_iface = "tailscale0"
+
+[[mounts]]
+name = "Root"
+path = "/"
+require_mount = false
+
+[[mounts]]
+name = "Media"
+path = "/mnt/media"
+# Alerts UNMOUNTED if absent from /proc/1/mounts instead of silently reporting / free space
+require_mount = true
+
+[[services]]
+name = "Jellyfin"
+group = "Media"
+container = "jellyfin"
+port = 8096
+
+[[services]]
+name = "qBittorrent"
+group = "Media"
+container = "qbittorrent"
+port = 8081
+
+[[services]]
+name = "FlareSolverr"
+group = "Media"
+container = "flaresolverr"
+tag = "Internal"
+
+[[services]]
+name = "Docs"
+group = "Web"
+container = "caddy"
+url = "https://docs.example.com"
+
+[[services]]
+name = "Cloudflared"
+group = "Web"
+container = "cloudflared"
+tag = "Tunnel"
+allow_actions = false
+
+[[services]]
+name = "Minecraft"
+group = "Games"
+container = "minecraft"
+tag = ":25565"

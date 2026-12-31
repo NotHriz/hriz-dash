@@ -1,0 +1,18 @@
+services:
+  hriz-dash:
+    build: .
+    container_name: hriz-dash
+    # Set UID to your host user (id -u) and GID to the docker socket group (getent group docker | cut -d: -f3)
+    user: "1000:999"
+    ports:
+      - "80:8080"
+    mem_limit: 64m
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro,rslave
+      - ./config.toml:/etc/hriz-dash/config.toml:ro
