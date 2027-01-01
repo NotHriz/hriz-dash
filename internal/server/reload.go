@@ -206,12 +206,13 @@ func (s *Server) handleConfigReload(w http.ResponseWriter, r *http.Request) {
 
 	res, err := s.ReloadConfig()
 	if err != nil {
+		s.logf("config reload failed: %v", err)
 		var valErr *configValidationError
 		if errors.As(err, &valErr) {
 			writeError(w, http.StatusBadRequest, valErr.Error())
 			return
 		}
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, http.StatusInternalServerError, "failed to read config file")
 		return
 	}
 

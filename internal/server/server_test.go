@@ -812,7 +812,13 @@ port = 8096
 			{Name: "jellyfin", State: "running"},
 		},
 	}
-	srv, ts, cfgPath := newReloadTestServer(t, initialTOML, hash, secret, fd, nil)
+	var reloadLogMu sync.Mutex
+	var reloadLogs []string
+	srv, ts, cfgPath := newReloadTestServer(t, initialTOML, hash, secret, fd, func(format string, args ...any) {
+		reloadLogMu.Lock()
+		reloadLogs = append(reloadLogs, fmt.Sprintf(format, args...))
+		reloadLogMu.Unlock()
+	})
 	cookie := loginTestCookie(t, ts.URL, "reload-pass")
 
 	postReload := func(origin string, ck *http.Cookie) *http.Response {
@@ -979,6 +985,27 @@ allow_actions = false
 	}
 	if snap.ConfigError != configReloadWarning {
 		t.Errorf("ConfigError = %q, want %q", snap.ConfigError, configReloadWarning)
+	}
+
+	// Missing config file -> 500 with sanitized error and server-side log entry.
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	r = postReload(ts.URL, cookie)
+	var readErrBody map[string]string
+	_ = json.NewDecoder(r.Body).Decode(&readErrBody)
+	r.Body.Close()
+	if r.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("missing config reload = %d, want 500", r.StatusCode)
+	}
+	if strings.Contains(readErrBody["error"], cfgPath) {
+		t.Errorf("HTTP 500 error leaked config path: %q", readErrBody["error"])
+	}
+	reloadLogMu.Lock()
+	sawReloadErrLog := len(reloadLogs) > 0
+	reloadLogMu.Unlock()
+	if !sawReloadErrLog {
+		t.Error("expected server-side log entry when POST /api/config/reload fails")
 	}
 
 	// Restoring valid config clears config_error.
