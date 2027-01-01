@@ -66,13 +66,14 @@ func main() {
 	})
 
 	srv := server.New(server.Dependencies{
-		Config:    cfg,
-		Host:      hostCollector,
-		Storage:   storageCollector,
-		Docker:    dockerClient,
-		Auth:      authMgr,
-		StaticFS:  web.Assets(),
-		Heartbeat: 15 * time.Second,
+		Config:     cfg,
+		ConfigPath: *cfgPath,
+		Host:       hostCollector,
+		Storage:    storageCollector,
+		Docker:     dockerClient,
+		Auth:       authMgr,
+		StaticFS:   web.Assets(),
+		Heartbeat:  15 * time.Second,
 	})
 
 	httpSrv := &http.Server{
@@ -92,14 +93,33 @@ func main() {
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	<-sigCh
+	defer signal.Stop(sigCh)
 
-	log.Printf("shutting down...")
-	srv.Stop()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := httpSrv.Shutdown(ctx); err != nil {
-		log.Printf("shutdown error: %v", err)
+	sighupCh := make(chan os.Signal, 1)
+	signal.Notify(sighupCh, syscall.SIGHUP)
+	defer signal.Stop(sighupCh)
+
+	for {
+		select {
+		case <-sighupCh:
+			res, err := srv.ReloadConfig()
+			if err != nil {
+				log.Printf("SIGHUP config reload failed: %v", err)
+			} else if len(res.RestartRequired) > 0 {
+				log.Printf("SIGHUP config reloaded (changed=%t, restart required for: %s)", res.Changed, strings.Join(res.RestartRequired, ", "))
+			} else {
+				log.Printf("SIGHUP config reloaded (changed=%t)", res.Changed)
+			}
+		case <-sigCh:
+			log.Printf("shutting down...")
+			srv.Stop()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := httpSrv.Shutdown(ctx); err != nil {
+				log.Printf("shutdown error: %v", err)
+			}
+			return
+		}
 	}
 }
 

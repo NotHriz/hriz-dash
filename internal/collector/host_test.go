@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -232,4 +233,118 @@ func TestHostCollectorDesktopWithoutSensors(t *testing.T) {
 	if m.Power != nil {
 		t.Errorf("expected nil Power on desktop without BAT*, got %+v", m.Power)
 	}
+}
+
+func TestHostCollectorUpdateConfigPreservesDeltasAndRaceSafe(t *testing.T) {
+	dir := t.TempDir()
+	procRoot := filepath.Join(dir, "proc")
+	sysRoot := filepath.Join(dir, "sys")
+	hostRoot := filepath.Join(dir, "root")
+
+	writeFixture(t, hostRoot, "etc/hostname", "fallback-host\n")
+	writeFixture(t, procRoot, "uptime", "600.0 1000.0\n")
+	writeFixture(t, procRoot, "loadavg", "0.10 0.10 0.10 1/50 100\n")
+	writeFixture(t, procRoot, "meminfo", "MemTotal: 4000000 kB\nMemAvailable: 2000000 kB\n")
+	// Initial CPU: total=1000, idle=800, busy=200
+	writeFixture(t, procRoot, "stat", "cpu  120 10 60 790 10 5 5 0 0 0\n")
+	writeFixture(t, procRoot, "1/net/dev",
+		"Inter-|   Receive |  Transmit\n"+
+			" face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n"+
+			"eth0: 1000 10 0 0 0 0 0 0 500 5 0 0 0 0 0 0\n"+
+			"eth1: 2000 20 0 0 0 0 0 0 1000 10 0 0 0 0 0 0\n"+
+			"wg0: 5000 50 0 0 0 0 0 0 2500 25 0 0 0 0 0 0\n")
+	writeFixture(t, sysRoot, "class/net/eth0/operstate", "up\n")
+	writeFixture(t, sysRoot, "class/net/eth0/carrier", "1\n")
+	writeFixture(t, sysRoot, "class/net/eth1/operstate", "up\n")
+	writeFixture(t, sysRoot, "class/net/eth1/carrier", "1\n")
+	writeFixture(t, sysRoot, "class/net/wg0/operstate", "unknown\n")
+	writeFixture(t, sysRoot, "class/net/wg0/carrier", "1\n")
+
+	var nowMu sync.Mutex
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	hc := NewHostCollector(HostOptions{
+		ProcRoot:     procRoot,
+		SysRoot:      sysRoot,
+		HostRoot:     hostRoot,
+		DisplayName:  "old-name",
+		PrimaryIface: "eth0",
+		VPNIface:     "wg0",
+		Now: func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		},
+	})
+
+	// Swap DisplayName and PrimaryIface (eth0 -> eth1), keep VPNIface (wg0).
+	hc.UpdateConfig("  new-name  ", "eth1", "wg0")
+
+	// Verify removed interface eth0 was pruned while wg0 remained cached.
+	hc.mu.Lock()
+	_, hasEth0 := hc.prevNet["eth0"]
+	_, hasWG0 := hc.prevNet["wg0"]
+	hc.mu.Unlock()
+	if hasEth0 {
+		t.Error("expected removed interface eth0 to be pruned from prevNet")
+	}
+	if !hasWG0 {
+		t.Error("expected unchanged interface wg0 to remain in prevNet")
+	}
+
+	// Advance 2s: CPU delta +400 total, +100 busy => 25.0%; wg0 RX +2000 B => 1000 B/s.
+	nowMu.Lock()
+	now = now.Add(2 * time.Second)
+	nowMu.Unlock()
+	writeFixture(t, procRoot, "stat", "cpu  190 10 90 1085 15 5 5 0 0 0\n")
+	writeFixture(t, procRoot, "1/net/dev",
+		"Inter-|   Receive |  Transmit\n"+
+			" face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n"+
+			"eth0: 5000 50 0 0 0 0 0 0 2500 25 0 0 0 0 0 0\n"+
+			"eth1: 4000 40 0 0 0 0 0 0 2000 20 0 0 0 0 0 0\n"+
+			"wg0: 7000 70 0 0 0 0 0 0 3500 35 0 0 0 0 0 0\n")
+
+	m := hc.Collect()
+	if m.Hostname != "new-name" {
+		t.Errorf("Hostname = %q, want new-name", m.Hostname)
+	}
+	if math.Abs(m.CPUPercent-25.0) > 0.01 {
+		t.Errorf("CPUPercent = %.2f, want 25.0 (CPU delta should be preserved across UpdateConfig)", m.CPUPercent)
+	}
+	if m.Network.Primary == nil || m.Network.Primary.Name != "eth1" {
+		t.Fatalf("Primary = %+v, want eth1", m.Network.Primary)
+	}
+	if m.Network.VPN == nil || m.Network.VPN.Name != "wg0" {
+		t.Fatalf("VPN = %+v, want wg0", m.Network.VPN)
+	}
+	if math.Abs(m.Network.VPN.RxBytesPerSec-1000.0) > 0.5 {
+		t.Errorf("VPN RxBytesPerSec = %.1f, want 1000.0 (unchanged interface delta should be preserved)", m.Network.VPN.RxBytesPerSec)
+	}
+
+	// Clearing DisplayName falls back to /etc/hostname.
+	hc.UpdateConfig("", "", "")
+	m2 := hc.Collect()
+	if m2.Hostname != "fallback-host" {
+		t.Errorf("Hostname after clearing DisplayName = %q, want fallback-host", m2.Hostname)
+	}
+	if m2.Network.Primary != nil || m2.Network.VPN != nil {
+		t.Errorf("expected nil Primary/VPN after clearing interfaces, got %+v", m2.Network)
+	}
+
+	// Concurrent UpdateConfig + Collect stress test for -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				if j%2 == 0 {
+					hc.UpdateConfig("host-a", "eth0", "wg0")
+				} else {
+					hc.UpdateConfig("", "eth1", "")
+				}
+				_ = hc.Collect()
+			}
+		}(i)
+	}
+	wg.Wait()
 }

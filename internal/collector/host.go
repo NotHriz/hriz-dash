@@ -130,6 +130,26 @@ func (hc *HostCollector) primeCounters() {
 	}
 }
 
+// UpdateConfig updates hot-reloadable host display and network interface settings.
+// CPU delta counters and unchanged interface counters are preserved; removed interfaces
+// are pruned from the network delta cache.
+func (hc *HostCollector) UpdateConfig(displayName, primaryIface, vpnIface string) {
+	displayName = strings.TrimSpace(displayName)
+	primaryIface = strings.TrimSpace(primaryIface)
+	vpnIface = strings.TrimSpace(vpnIface)
+
+	hc.mu.Lock()
+	hc.opts.DisplayName = displayName
+	hc.opts.PrimaryIface = primaryIface
+	hc.opts.VPNIface = vpnIface
+	for iface := range hc.prevNet {
+		if iface != primaryIface && iface != vpnIface {
+			delete(hc.prevNet, iface)
+		}
+	}
+	hc.mu.Unlock()
+}
+
 // Collect samples all host metrics from /proc, /sys, and host /etc.
 func (hc *HostCollector) Collect() HostMetrics {
 	var m HostMetrics
@@ -147,7 +167,10 @@ func (hc *HostCollector) Collect() HostMetrics {
 }
 
 func (hc *HostCollector) readHostname() string {
-	if s := strings.TrimSpace(hc.opts.DisplayName); s != "" {
+	hc.mu.Lock()
+	displayName := hc.opts.DisplayName
+	hc.mu.Unlock()
+	if s := strings.TrimSpace(displayName); s != "" {
 		return s
 	}
 	if b, err := os.ReadFile(filepath.Join(hc.opts.HostRoot, "etc", "hostname")); err == nil {
@@ -431,16 +454,21 @@ func (hc *HostCollector) readPower() *PowerMetrics {
 }
 
 func (hc *HostCollector) sampleNetwork() NetworkMetrics {
+	hc.mu.Lock()
+	primaryIface := hc.opts.PrimaryIface
+	vpnIface := hc.opts.VPNIface
+	hc.mu.Unlock()
+
 	now := hc.now()
 	devMap := hc.readNetDev()
 	wirelessMap := hc.readWireless()
 
 	var nm NetworkMetrics
-	if hc.opts.PrimaryIface != "" {
-		nm.Primary = hc.buildIfaceMetrics(hc.opts.PrimaryIface, now, devMap, wirelessMap)
+	if primaryIface != "" {
+		nm.Primary = hc.buildIfaceMetrics(primaryIface, now, devMap, wirelessMap)
 	}
-	if hc.opts.VPNIface != "" {
-		nm.VPN = hc.buildIfaceMetrics(hc.opts.VPNIface, now, devMap, wirelessMap)
+	if vpnIface != "" {
+		nm.VPN = hc.buildIfaceMetrics(vpnIface, now, devMap, wirelessMap)
 	}
 	return nm
 }

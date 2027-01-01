@@ -145,6 +145,20 @@ type dockerStatsJSON struct {
 	} `json:"memory_stats"`
 }
 
+// SetSelfContainer updates Layer-3 self-container protection live.
+// When name is empty, it falls back to the DASH_SELF_CONTAINER environment variable.
+func (dc *DockerClient) SetSelfContainer(name string) {
+	selfName := strings.TrimSpace(name)
+	if selfName == "" {
+		selfName = strings.TrimSpace(os.Getenv("DASH_SELF_CONTAINER"))
+	}
+	selfName = strings.TrimPrefix(selfName, "/")
+
+	dc.mu.Lock()
+	dc.selfContainer = selfName
+	dc.mu.Unlock()
+}
+
 // IsSelf reports whether a container matches any of the 3 self-protection layers:
 // (1) container ID prefix matches os.Hostname(),
 // (2) /proc/self/mountinfo exposes /docker/containers/<64-hex-id>/,
@@ -162,7 +176,10 @@ func (dc *DockerClient) IsSelf(id, name string) bool {
 		return true
 	}
 	// Layer 3: explicit configured self container name.
-	if dc.selfContainer != "" && cleanName == dc.selfContainer {
+	dc.mu.Lock()
+	selfContainer := dc.selfContainer
+	dc.mu.Unlock()
+	if selfContainer != "" && cleanName == selfContainer {
 		return true
 	}
 	return false

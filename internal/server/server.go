@@ -2,12 +2,15 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +45,7 @@ type Snapshot struct {
 	Services    []ServiceView                `json:"services"`
 	Other       []collector.ContainerMetrics `json:"other"`
 	DockerError string                       `json:"docker_error,omitempty"`
+	ConfigError string                       `json:"config_error,omitempty"`
 	ReadOnly    bool                         `json:"read_only"`
 }
 
@@ -65,6 +69,8 @@ type ServiceView struct {
 // Dependencies wires all backend components into the HTTP server.
 type Dependencies struct {
 	Config        *config.Config
+	ConfigPath    string
+	Logf          func(string, ...any)
 	Host          *collector.HostCollector
 	Storage       *collector.StorageCollector
 	Docker        DockerAPI
@@ -76,7 +82,10 @@ type Dependencies struct {
 
 // Server serves the embedded dashboard UI, live SSE stream, and authenticated container API.
 type Server struct {
-	cfg       *config.Config
+	configPath string
+	logf       func(string, ...any)
+	baseCfg    *config.Config
+
 	host      *collector.HostCollector
 	storage   *collector.StorageCollector
 	docker    DockerAPI
@@ -89,17 +98,22 @@ type Server struct {
 	stopCh    chan struct{}
 	stopOnce  sync.Once
 
+	cfgMu              sync.RWMutex
+	cfg                *config.Config
 	serviceByContainer map[string]config.ServiceConfig
+	configError        string
+
+	reloadMu       sync.Mutex
+	lastValidHash  [32]byte
+	hasLastHash    bool
+	lastFailedHash [32]byte
+	hasFailedHash  bool
+	lastErrSig     string
 }
 
 // New constructs a Server and registers all HTTP routes.
 func New(deps Dependencies) *Server {
-	svcMap := make(map[string]config.ServiceConfig, len(deps.Config.Services))
-	for _, svc := range deps.Config.Services {
-		if svc.Container != "" {
-			svcMap[svc.Container] = svc
-		}
-	}
+	svcMap := buildServiceMap(deps.Config.Services)
 
 	maxLogStreams := deps.MaxLogStreams
 	if maxLogStreams <= 0 {
@@ -109,8 +123,15 @@ func New(deps Dependencies) *Server {
 	if heartbeat <= 0 {
 		heartbeat = defaultLogHeartbeat
 	}
+	logf := deps.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
 
 	s := &Server{
+		configPath:         strings.TrimSpace(deps.ConfigPath),
+		logf:               logf,
+		baseCfg:            &config.Config{Server: deps.Config.Server},
 		cfg:                deps.Config,
 		host:               deps.Host,
 		storage:            deps.Storage,
@@ -122,6 +143,13 @@ func New(deps Dependencies) *Server {
 		logSem:             make(chan struct{}, maxLogStreams),
 		heartbeat:          heartbeat,
 		stopCh:             make(chan struct{}),
+	}
+
+	if s.configPath != "" {
+		if data, err := os.ReadFile(s.configPath); err == nil {
+			s.lastValidHash = sha256.Sum256(data)
+			s.hasLastHash = true
+		}
 	}
 
 	interval := time.Duration(deps.Config.Server.PollIntervalMS) * time.Millisecond
@@ -163,6 +191,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
 	s.mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+	s.mux.HandleFunc("POST /api/config/reload", s.handleConfigReload)
 	s.mux.HandleFunc("GET /api/containers/{name}/logs", s.handleContainerLogs)
 	s.mux.HandleFunc("POST /api/containers/{name}/{action}", s.handleContainerAction)
 
@@ -176,6 +205,11 @@ func (s *Server) routes() {
 }
 
 func (s *Server) buildSnapshot(ctx context.Context) Snapshot {
+	s.cfgMu.RLock()
+	cfg := s.cfg
+	cfgErr := s.configError
+	s.cfgMu.RUnlock()
+
 	hostMetrics := s.host.Collect()
 	mounts := s.storage.Collect()
 
@@ -195,9 +229,9 @@ func (s *Server) buildSnapshot(ctx context.Context) Snapshot {
 		byName[c.Name] = c
 	}
 
-	configured := make(map[string]bool, len(s.cfg.Services))
-	services := make([]ServiceView, 0, len(s.cfg.Services))
-	for _, svc := range s.cfg.Services {
+	configured := make(map[string]bool, len(cfg.Services))
+	services := make([]ServiceView, 0, len(cfg.Services))
+	for _, svc := range cfg.Services {
 		view := ServiceView{
 			Name:         svc.Name,
 			Group:        svc.Group,
@@ -237,15 +271,17 @@ func (s *Server) buildSnapshot(ctx context.Context) Snapshot {
 		Timestamp:   time.Now().UTC().Format(time.RFC3339),
 		Host:        hostMetrics,
 		Mounts:      mounts,
-		Groups:      s.cfg.OrderedGroups(),
+		Groups:      cfg.OrderedGroups(),
 		Services:    services,
 		Other:       other,
 		DockerError: dockerErr,
+		ConfigError: cfgErr,
 		ReadOnly:    s.auth.ReadOnly(),
 	}
 }
 
 func (s *Server) collectJSON(ctx context.Context) []byte {
+	s.maybeReloadOnTick()
 	snap := s.buildSnapshot(ctx)
 	b, err := json.Marshal(snap)
 	if err != nil {
@@ -368,7 +404,10 @@ func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if svc, ok := s.serviceByContainer[name]; ok && !svc.ActionsAllowed() {
+	s.cfgMu.RLock()
+	svc, ok := s.serviceByContainer[name]
+	s.cfgMu.RUnlock()
+	if ok && !svc.ActionsAllowed() {
 		writeError(w, http.StatusForbidden, "actions are disabled for this container")
 		return
 	}
