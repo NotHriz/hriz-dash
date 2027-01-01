@@ -8,7 +8,7 @@ Ultra-lightweight single-binary Go dashboard for self-hosted Docker servers. Str
 - **Zero idle polling:** Collector ticks run only while at least one SSE client (`/api/events`) is connected.
 - **Host-aware service tiles:** Port-based services resolve dynamically to `http://<hostname>:<port>` so bookmarks work over Tailscale, MagicDNS, or home LAN without hard-coded IPs.
 - **Laptop & storage safety:** Monitors `coretemp`/`x86_pkg_temp`, `hwmon` fan RPM (distinguishing `0 RPM` from absent sensors), AC/battery UPS state, Wi-Fi/VPN interfaces (including `tailscale0` TUN state), and `/proc/1/mounts` mount verification with timeout-guarded `statfs`.
-- **Action-only authentication:** Viewing telemetry is instant. Start/Stop/Restart controls require unlocking with a salted PBKDF2-SHA256 password/PIN (`HttpOnly; SameSite=Strict` cookie, per-IP rate limiting, same-origin CSRF checks, and 3-layer self-container protection).
+- **Action-only authentication:** Viewing telemetry is instant. Start/Stop/Restart controls and live container log viewing (`Logs` modal with tail, filter, pause/resume, timestamps, wrap, and copy) require unlocking with a salted PBKDF2-SHA256 password/PIN (`HttpOnly; SameSite=Strict` cookie, per-IP rate limiting, same-origin CSRF checks, and 3-layer self-container protection).
 
 ## Quick Start
 

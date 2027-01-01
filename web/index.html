@@ -100,6 +100,53 @@
     </form>
   </dialog>
 
+  <!-- Live Container Logs Modal -->
+  <dialog id="logs-modal" class="modal modal-logs" aria-labelledby="logs-title">
+    <div class="logs-shell">
+      <div class="logs-header">
+        <div class="logs-title-group">
+          <h2 id="logs-title" class="modal-title mono">Logs</h2>
+          <span id="logs-status-pill" class="pill pill-connecting" role="status" aria-live="polite">
+            <span class="pill-dot" aria-hidden="true"></span>
+            <span id="logs-status-text">Connecting</span>
+          </span>
+        </div>
+        <button id="logs-close" class="btn logs-btn" type="button" aria-label="Close log viewer">Close</button>
+      </div>
+
+      <div class="logs-toolbar">
+        <label class="logs-select-wrap" for="logs-tail">
+          <span class="logs-label">Tail</span>
+          <select id="logs-tail" class="logs-select mono">
+            <option value="100">100</option>
+            <option value="250" selected>250</option>
+            <option value="500">500</option>
+          </select>
+        </label>
+
+        <div class="logs-filter-wrap">
+          <input id="logs-filter" class="input logs-filter" type="search" placeholder="Filter logs..." aria-label="Filter log lines">
+          <span id="logs-match-count" class="logs-match-count mono" hidden></span>
+        </div>
+
+        <div class="logs-actions">
+          <button id="logs-pause" class="btn logs-btn" type="button" aria-pressed="false">Pause</button>
+          <button id="logs-ts" class="btn logs-btn" type="button" aria-pressed="false">Timestamps</button>
+          <button id="logs-wrap" class="btn logs-btn" type="button" aria-pressed="false">Wrap</button>
+          <button id="logs-copy" class="btn logs-btn" type="button">Copy</button>
+        </div>
+      </div>
+
+      <div id="logs-error" class="alert-banner logs-error" role="alert" hidden></div>
+
+      <div class="logs-viewport-wrap">
+        <div id="logs-output" class="logs-output mono" role="log" aria-live="off" tabindex="0"></div>
+        <div id="logs-empty" class="logs-empty" hidden>No log output for this container</div>
+        <button id="logs-jump-bottom" class="btn logs-jump-bottom" type="button" hidden>Jump to bottom</button>
+      </div>
+    </div>
+  </dialog>
+
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/app.js"></script>

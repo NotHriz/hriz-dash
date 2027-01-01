@@ -3,6 +3,8 @@
 
   const el = (id) => document.getElementById(id);
 
+  const MAX_LOG_LINES = 2000;
+
   const state = {
     snap: null,
     authenticated: false,
@@ -11,6 +13,22 @@
     confirmTarget: null,
     toastTimer: null,
     es: null,
+  };
+
+  const logsState = {
+    container: null,
+    triggerEl: null,
+    controller: null,
+    lines: [],
+    pausedQueue: [],
+    paused: false,
+    ended: false,
+    errored: false,
+    showTs: false,
+    wrap: false,
+    autoScroll: true,
+    filter: "",
+    tail: 250,
   };
 
   function fmtBytes(bytes, useSI) {
@@ -365,33 +383,56 @@
     card.appendChild(inner);
 
     const containerName = isOther ? item.name : item.container;
-    const canControl =
+    const canViewLogs =
       state.authenticated &&
       !state.readOnly &&
       Boolean(containerName) &&
-      !item.is_self &&
-      (isOther || item.allow_actions !== false) &&
       stateStr !== "missing" &&
-      stateStr !== "unknown";
+      stateStr !== "unknown" &&
+      stateStr !== "unmapped";
+    const canControl =
+      canViewLogs &&
+      !item.is_self &&
+      (isOther || item.allow_actions !== false);
 
-    if (canControl) {
+    if (canControl || canViewLogs) {
       const ctrls = document.createElement("div");
       ctrls.className = "c-controls";
-      const busy = state.pendingActions.has(containerName);
 
-      if (isRunning) {
-        const restartBtn = makeActionBtn("Restart", containerName, "restart", busy, false);
-        const stopBtn = makeActionBtn("Stop", containerName, "stop", busy, true);
-        ctrls.appendChild(restartBtn);
-        ctrls.appendChild(stopBtn);
-      } else {
-        const startBtn = makeActionBtn("Start", containerName, "start", busy, false);
-        ctrls.appendChild(startBtn);
+      if (canControl) {
+        const busy = state.pendingActions.has(containerName);
+        if (isRunning) {
+          const restartBtn = makeActionBtn("Restart", containerName, "restart", busy, false);
+          const stopBtn = makeActionBtn("Stop", containerName, "stop", busy, true);
+          ctrls.appendChild(restartBtn);
+          ctrls.appendChild(stopBtn);
+        } else {
+          const startBtn = makeActionBtn("Start", containerName, "start", busy, false);
+          ctrls.appendChild(startBtn);
+        }
       }
+
+      if (canViewLogs) {
+        ctrls.appendChild(makeLogsBtn(containerName));
+      }
+
       card.appendChild(ctrls);
     }
 
     return card;
+  }
+
+  function makeLogsBtn(containerName) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "act-btn";
+    b.dataset.container = containerName;
+    b.dataset.action = "logs";
+    b.textContent = "Logs";
+    b.addEventListener("click", () => {
+      openLogsModal(containerName, b);
+    });
+    return b;
   }
 
   function makeActionBtn(label, containerName, action, busy, danger) {
@@ -538,6 +579,360 @@
     }
   }
 
+  function formatLogTimestamp(iso) {
+    if (!iso) return "";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const pad2 = (n) => String(n).padStart(2, "0");
+    const pad3 = (n) => String(n).padStart(3, "0");
+    return (
+      pad2(d.getHours()) + ":" +
+      pad2(d.getMinutes()) + ":" +
+      pad2(d.getSeconds()) + "." +
+      pad3(d.getMilliseconds())
+    );
+  }
+
+  function setLogsStatus(kind, label) {
+    const pill = el("logs-status-pill");
+    pill.className = "pill pill-" + kind;
+    el("logs-status-text").textContent = label;
+  }
+
+  function showLogsError(msg) {
+    const errEl = el("logs-error");
+    errEl.textContent = msg;
+    errEl.hidden = false;
+    el("logs-empty").hidden = true;
+  }
+
+  function clearLogsError() {
+    const errEl = el("logs-error");
+    errEl.textContent = "";
+    errEl.hidden = true;
+  }
+
+  function matchesLogFilter(entry) {
+    const q = logsState.filter.trim().toLowerCase();
+    if (!q) return true;
+    if (entry.text.toLowerCase().includes(q)) return true;
+    if (logsState.showTs && entry.tsFmt && (entry.tsFmt.toLowerCase().includes(q) || entry.ts.toLowerCase().includes(q))) {
+      return true;
+    }
+    return false;
+  }
+
+  function createLogRow(entry) {
+    const row = document.createElement("div");
+    row.className = "log-line" + (entry.stream === "stderr" ? " log-line-stderr" : "");
+
+    const tsSpan = document.createElement("span");
+    tsSpan.className = "log-ts";
+    tsSpan.textContent = entry.tsFmt || "";
+    if (entry.ts) tsSpan.title = entry.ts;
+
+    const textSpan = document.createElement("span");
+    textSpan.className = "log-text";
+    textSpan.textContent = entry.text;
+
+    row.appendChild(tsSpan);
+    row.appendChild(textSpan);
+    entry._node = row;
+    return row;
+  }
+
+  function updateLogsEmptyAndMatches() {
+    const total = logsState.lines.length;
+    const hasFilter = logsState.filter.trim().length > 0;
+    const countEl = el("logs-match-count");
+    const emptyEl = el("logs-empty");
+    const out = el("logs-output");
+
+    if (hasFilter) {
+      const visible = out.childElementCount;
+      countEl.textContent = visible + " / " + total;
+      countEl.hidden = false;
+    } else {
+      countEl.hidden = true;
+    }
+
+    if (logsState.errored) {
+      emptyEl.hidden = true;
+      return;
+    }
+    if (total === 0) {
+      emptyEl.textContent = "No log output for this container";
+      emptyEl.hidden = false;
+    } else if (hasFilter && out.childElementCount === 0) {
+      emptyEl.textContent = "No matching log lines";
+      emptyEl.hidden = false;
+    } else {
+      emptyEl.hidden = true;
+    }
+  }
+
+  function scrollLogsToBottom() {
+    const out = el("logs-output");
+    out.scrollTop = out.scrollHeight;
+  }
+
+  function renderAllLogRows() {
+    const out = el("logs-output");
+    out.textContent = "";
+    const frag = document.createDocumentFragment();
+    for (const entry of logsState.lines) {
+      entry._node = null;
+      if (matchesLogFilter(entry)) {
+        frag.appendChild(createLogRow(entry));
+      }
+    }
+    out.appendChild(frag);
+    updateLogsEmptyAndMatches();
+    if (logsState.autoScroll) {
+      scrollLogsToBottom();
+    }
+  }
+
+  function appendLogEntry(entry) {
+    logsState.lines.push(entry);
+    if (logsState.lines.length > MAX_LOG_LINES) {
+      const dropped = logsState.lines.shift();
+      if (dropped && dropped._node && dropped._node.parentNode) {
+        dropped._node.parentNode.removeChild(dropped._node);
+        dropped._node = null;
+      }
+    }
+    if (matchesLogFilter(entry)) {
+      el("logs-output").appendChild(createLogRow(entry));
+      if (logsState.autoScroll) {
+        scrollLogsToBottom();
+      }
+    }
+    updateLogsEmptyAndMatches();
+  }
+
+  function handleIncomingLog(msg) {
+    const entry = {
+      stream: msg.stream === "stderr" ? "stderr" : "stdout",
+      ts: typeof msg.ts === "string" ? msg.ts : "",
+      tsFmt: formatLogTimestamp(typeof msg.ts === "string" ? msg.ts : ""),
+      text: typeof msg.text === "string" ? msg.text : "",
+      _node: null,
+    };
+    if (logsState.paused) {
+      logsState.pausedQueue.push(entry);
+      if (logsState.pausedQueue.length > MAX_LOG_LINES) {
+        logsState.pausedQueue.shift();
+      }
+      return;
+    }
+    appendLogEntry(entry);
+  }
+
+  function abortLogStream() {
+    if (logsState.controller) {
+      logsState.controller.abort();
+      logsState.controller = null;
+    }
+  }
+
+  function restoreLogsFocus() {
+    const container = logsState.container;
+    const trigger = logsState.triggerEl;
+    logsState.triggerEl = null;
+    if (trigger && trigger.isConnected) {
+      trigger.focus({ preventScroll: true });
+      return;
+    }
+    if (container) {
+      const match = Array.from(el("services-root").querySelectorAll("button.act-btn")).find(
+        (b) => b.dataset.container === container && b.dataset.action === "logs"
+      );
+      if (match) match.focus({ preventScroll: true });
+    }
+  }
+
+  function closeLogsModal() {
+    abortLogStream();
+    const modal = el("logs-modal");
+    if (modal.open) {
+      modal.close();
+    } else {
+      restoreLogsFocus();
+    }
+  }
+
+  function openLogsModal(containerName, triggerBtn) {
+    abortLogStream();
+    logsState.container = containerName;
+    logsState.triggerEl = triggerBtn || null;
+    logsState.paused = false;
+    logsState.filter = "";
+    logsState.tail = Number(el("logs-tail").value) || 250;
+
+    el("logs-title").textContent = containerName;
+    el("logs-filter").value = "";
+    el("logs-pause").textContent = "Pause";
+    el("logs-pause").setAttribute("aria-pressed", "false");
+    el("logs-ts").setAttribute("aria-pressed", String(logsState.showTs));
+    el("logs-wrap").setAttribute("aria-pressed", String(logsState.wrap));
+    el("logs-output").classList.toggle("show-ts", logsState.showTs);
+    el("logs-output").classList.toggle("wrap", logsState.wrap);
+
+    const modal = el("logs-modal");
+    if (!modal.open) {
+      modal.showModal();
+    }
+    connectLogStream();
+  }
+
+  function processLogFrame(rawLine) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) return true;
+    let msg;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch (_) {
+      return true;
+    }
+    if (msg.type === "ping") return true;
+    if (msg.type === "error") {
+      logsState.errored = true;
+      setLogsStatus("error", "Error");
+      showLogsError(msg.error || "Log stream error");
+      return false;
+    }
+    if (msg.type === "log") {
+      handleIncomingLog(msg);
+    }
+    return true;
+  }
+
+  async function connectLogStream() {
+    abortLogStream();
+    const controller = new AbortController();
+    logsState.controller = controller;
+    logsState.lines = [];
+    logsState.pausedQueue = [];
+    logsState.ended = false;
+    logsState.errored = false;
+    logsState.autoScroll = true;
+
+    el("logs-output").textContent = "";
+    el("logs-jump-bottom").hidden = true;
+    el("logs-empty").hidden = true;
+    el("logs-match-count").hidden = true;
+    clearLogsError();
+    setLogsStatus("connecting", "Connecting");
+
+    const url =
+      "/api/containers/" +
+      encodeURIComponent(logsState.container) +
+      "/logs?tail=" +
+      encodeURIComponent(String(logsState.tail));
+
+    try {
+      const resp = await fetch(url, {
+        credentials: "same-origin",
+        referrerPolicy: "same-origin",
+        signal: controller.signal,
+      });
+
+      if (logsState.controller !== controller) return;
+
+      if (resp.status === 401) {
+        closeLogsModal();
+        state.authenticated = false;
+        updateAuthButton();
+        if (state.snap) renderServices(state.snap);
+        showToast("Session expired. Unlock controls to continue.", true);
+        return;
+      }
+
+      if (!resp.ok) {
+        const data = await resp.json().catch(() => ({}));
+        logsState.errored = true;
+        setLogsStatus("error", "Error");
+        showLogsError(data.error || ("Failed to load logs (HTTP " + resp.status + ")"));
+        return;
+      }
+
+      setLogsStatus(logsState.paused ? "paused" : "live", logsState.paused ? "Paused" : "Live");
+      updateLogsEmptyAndMatches();
+
+      if (!resp.body) {
+        logsState.ended = true;
+        setLogsStatus("ended", "Ended");
+        return;
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let remainder = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (logsState.controller !== controller) return;
+
+        if (done) {
+          remainder += decoder.decode();
+          break;
+        }
+
+        remainder += decoder.decode(value, { stream: true });
+        let nlIdx;
+        while ((nlIdx = remainder.indexOf("\n")) !== -1) {
+          const rawLine = remainder.slice(0, nlIdx);
+          remainder = remainder.slice(nlIdx + 1);
+          if (!processLogFrame(rawLine)) return;
+        }
+      }
+
+      if (!processLogFrame(remainder)) return;
+
+      if (logsState.controller === controller && !logsState.errored) {
+        logsState.ended = true;
+        setLogsStatus("ended", "Ended");
+        updateLogsEmptyAndMatches();
+      }
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (logsState.controller !== controller) return;
+      logsState.errored = true;
+      setLogsStatus("error", "Error");
+      showLogsError("Log stream disconnected");
+    }
+  }
+
+  async function copyVisibleLogs() {
+    const visible = logsState.lines.filter(matchesLogFilter);
+    if (visible.length === 0) {
+      showToast("No visible log lines to copy", true);
+      return;
+    }
+    const text = visible
+      .map((line) => (logsState.showTs && line.tsFmt ? line.tsFmt + " " : "") + line.text)
+      .join("\n");
+
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      showToast("Copied " + visible.length + " log line" + (visible.length === 1 ? "" : "s"), false);
+    } catch (_) {
+      showToast("Failed to copy logs to clipboard", true);
+    }
+  }
+
   function connectSSE() {
     if (state.es) state.es.close();
     const es = new EventSource("/api/events");
@@ -563,6 +958,7 @@
   // Wire events
   el("auth-btn").addEventListener("click", async () => {
     if (state.authenticated) {
+      closeLogsModal();
       try {
         const resp = await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
         if (!resp.ok) {
@@ -625,6 +1021,90 @@
     el("confirm-modal").close();
     state.confirmTarget = null;
     await executeContainerAction(name, action);
+  });
+
+  // Logs modal events
+  el("logs-close").addEventListener("click", closeLogsModal);
+  el("logs-modal").addEventListener("close", () => {
+    abortLogStream();
+    restoreLogsFocus();
+  });
+  el("logs-modal").addEventListener("click", (evt) => {
+    if (evt.target === el("logs-modal")) {
+      closeLogsModal();
+    }
+  });
+  window.addEventListener("beforeunload", abortLogStream);
+
+  el("logs-tail").addEventListener("change", (evt) => {
+    logsState.tail = Number(evt.target.value) || 250;
+    if (logsState.container) {
+      connectLogStream();
+    }
+  });
+
+  el("logs-filter").addEventListener("input", (evt) => {
+    logsState.filter = evt.target.value;
+    renderAllLogRows();
+  });
+
+  el("logs-pause").addEventListener("click", () => {
+    logsState.paused = !logsState.paused;
+    const btn = el("logs-pause");
+    btn.textContent = logsState.paused ? "Resume" : "Pause";
+    btn.setAttribute("aria-pressed", String(logsState.paused));
+
+    if (!logsState.paused && logsState.pausedQueue.length > 0) {
+      const queued = logsState.pausedQueue;
+      logsState.pausedQueue = [];
+      for (const entry of queued) {
+        logsState.lines.push(entry);
+      }
+      if (logsState.lines.length > MAX_LOG_LINES) {
+        logsState.lines = logsState.lines.slice(logsState.lines.length - MAX_LOG_LINES);
+      }
+      renderAllLogRows();
+    }
+
+    if (!logsState.errored) {
+      if (logsState.ended) {
+        setLogsStatus("ended", "Ended");
+      } else if (logsState.paused) {
+        setLogsStatus("paused", "Paused");
+      } else {
+        setLogsStatus("live", "Live");
+      }
+    }
+  });
+
+  el("logs-ts").addEventListener("click", () => {
+    logsState.showTs = !logsState.showTs;
+    el("logs-ts").setAttribute("aria-pressed", String(logsState.showTs));
+    el("logs-output").classList.toggle("show-ts", logsState.showTs);
+    if (logsState.filter.trim().length > 0) {
+      renderAllLogRows();
+    }
+  });
+
+  el("logs-wrap").addEventListener("click", () => {
+    logsState.wrap = !logsState.wrap;
+    el("logs-wrap").setAttribute("aria-pressed", String(logsState.wrap));
+    el("logs-output").classList.toggle("wrap", logsState.wrap);
+  });
+
+  el("logs-copy").addEventListener("click", copyVisibleLogs);
+
+  el("logs-output").addEventListener("scroll", () => {
+    const out = el("logs-output");
+    const nearBottom = out.scrollHeight - out.scrollTop - out.clientHeight <= 24;
+    logsState.autoScroll = nearBottom;
+    el("logs-jump-bottom").hidden = nearBottom;
+  });
+
+  el("logs-jump-bottom").addEventListener("click", () => {
+    logsState.autoScroll = true;
+    el("logs-jump-bottom").hidden = true;
+    scrollLogsToBottom();
   });
 
   // Boot
