@@ -163,11 +163,9 @@ func (c *Config) ApplyRestartOnlyFrom(base *Config) []string {
 	for _, fc := range checks {
 		want := normalizeOrDefault(fc.baseVal, fc.fallback)
 		got := normalizeOrDefault(*fc.cur, fc.fallback)
+		*fc.cur = want
 		if got != want {
-			*fc.cur = want
 			changed = append(changed, fc.key)
-		} else {
-			*fc.cur = want
 		}
 	}
 	return changed

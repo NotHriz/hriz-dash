@@ -162,11 +162,7 @@ func (s *Server) maybeReloadOnTick() {
 
 	sum := sha256.Sum256(data)
 	if s.hasLastHash && sum == s.lastValidHash {
-		s.cfgMu.RLock()
-		hadErr := s.configError != ""
-		s.cfgMu.RUnlock()
-		if hadErr || s.lastErrSig != "" {
-			s.setConfigError("")
+		if s.setConfigError("") || s.lastErrSig != "" {
 			s.lastErrSig = ""
 			s.hasFailedHash = false
 			s.logf("config auto-reload recovered: reverted to last valid config")
