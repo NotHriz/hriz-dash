@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/NotHriz/hriz-dash/internal/auth"
@@ -16,10 +19,18 @@ import (
 	"github.com/NotHriz/hriz-dash/internal/hub"
 )
 
+const (
+	maxConcurrentLogStreams = 4
+	defaultLogHeartbeat     = 15 * time.Second
+	defaultLogTail          = 250
+	maxLogTail              = 500
+)
+
 // DockerAPI abstracts DockerClient for server integration tests.
 type DockerAPI interface {
 	Collect(ctx context.Context) ([]collector.ContainerMetrics, error)
 	Action(ctx context.Context, name, action string) error
+	StreamLogs(ctx context.Context, name string, opts collector.LogOptions) (*collector.LogStream, error)
 }
 
 // Snapshot is the JSON payload served by GET /api/status and streamed over GET /api/events.
@@ -53,25 +64,30 @@ type ServiceView struct {
 
 // Dependencies wires all backend components into the HTTP server.
 type Dependencies struct {
-	Config    *config.Config
-	Host      *collector.HostCollector
-	Storage   *collector.StorageCollector
-	Docker    DockerAPI
-	Auth      *auth.Manager
-	StaticFS  fs.FS
-	Heartbeat time.Duration
+	Config        *config.Config
+	Host          *collector.HostCollector
+	Storage       *collector.StorageCollector
+	Docker        DockerAPI
+	Auth          *auth.Manager
+	StaticFS      fs.FS
+	Heartbeat     time.Duration
+	MaxLogStreams int
 }
 
 // Server serves the embedded dashboard UI, live SSE stream, and authenticated container API.
 type Server struct {
-	cfg      *config.Config
-	host     *collector.HostCollector
-	storage  *collector.StorageCollector
-	docker   DockerAPI
-	auth     *auth.Manager
-	staticFS fs.FS
-	hub      *hub.Hub
-	mux      *http.ServeMux
+	cfg       *config.Config
+	host      *collector.HostCollector
+	storage   *collector.StorageCollector
+	docker    DockerAPI
+	auth      *auth.Manager
+	staticFS  fs.FS
+	hub       *hub.Hub
+	mux       *http.ServeMux
+	logSem    chan struct{}
+	heartbeat time.Duration
+	stopCh    chan struct{}
+	stopOnce  sync.Once
 
 	serviceByContainer map[string]config.ServiceConfig
 }
@@ -85,6 +101,15 @@ func New(deps Dependencies) *Server {
 		}
 	}
 
+	maxLogStreams := deps.MaxLogStreams
+	if maxLogStreams <= 0 {
+		maxLogStreams = maxConcurrentLogStreams
+	}
+	heartbeat := deps.Heartbeat
+	if heartbeat <= 0 {
+		heartbeat = defaultLogHeartbeat
+	}
+
 	s := &Server{
 		cfg:                deps.Config,
 		host:               deps.Host,
@@ -94,6 +119,9 @@ func New(deps Dependencies) *Server {
 		staticFS:           deps.StaticFS,
 		serviceByContainer: svcMap,
 		mux:                http.NewServeMux(),
+		logSem:             make(chan struct{}, maxLogStreams),
+		heartbeat:          heartbeat,
+		stopCh:             make(chan struct{}),
 	}
 
 	interval := time.Duration(deps.Config.Server.PollIntervalMS) * time.Millisecond
@@ -116,8 +144,11 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-// Stop halts the SSE hub polling loop cleanly.
+// Stop halts the SSE hub polling loop and closes active log streams cleanly.
 func (s *Server) Stop() {
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+	})
 	s.hub.Stop()
 }
 
@@ -132,6 +163,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/auth/me", s.handleAuthMe)
 	s.mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+	s.mux.HandleFunc("GET /api/containers/{name}/logs", s.handleContainerLogs)
 	s.mux.HandleFunc("POST /api/containers/{name}/{action}", s.handleContainerAction)
 
 	if s.staticFS != nil {
@@ -362,6 +394,171 @@ func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request) {
 		"container": name,
 		"action":    action,
 	})
+}
+
+type logLineFrame struct {
+	Type   string `json:"type"`
+	Stream string `json:"stream"`
+	TS     string `json:"ts,omitempty"`
+	Text   string `json:"text"`
+}
+
+type logErrorFrame struct {
+	Type  string `json:"type"`
+	Error string `json:"error"`
+}
+
+var logPingFrame = []byte("{\"type\":\"ping\"}\n")
+
+func (s *Server) handleContainerLogs(w http.ResponseWriter, r *http.Request) {
+	if !requireSameOrigin(w, r) || !s.requireWritable(w) {
+		return
+	}
+	if !s.auth.IsAuthenticated(r) {
+		writeError(w, http.StatusUnauthorized, "unlock controls to view container logs")
+		return
+	}
+
+	name := strings.TrimSpace(r.PathValue("name"))
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		writeError(w, http.StatusBadRequest, "invalid container name")
+		return
+	}
+
+	tail := defaultLogTail
+	if rawTail := strings.TrimSpace(r.URL.Query().Get("tail")); rawTail != "" {
+		n, err := strconv.Atoi(rawTail)
+		if err != nil || n < 1 {
+			writeError(w, http.StatusBadRequest, "invalid tail parameter")
+			return
+		}
+		if n > maxLogTail {
+			n = maxLogTail
+		}
+		tail = n
+	}
+
+	if s.docker == nil {
+		writeError(w, http.StatusServiceUnavailable, "docker client unavailable")
+		return
+	}
+
+	select {
+	case s.logSem <- struct{}{}:
+		defer func() { <-s.logSem }()
+	default:
+		writeError(w, http.StatusTooManyRequests, "too many active log streams")
+		return
+	}
+
+	streamCtx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-s.stopCh:
+			cancel()
+		case <-streamCtx.Done():
+		}
+	}()
+
+	stream, err := s.docker.StreamLogs(streamCtx, name, collector.LogOptions{
+		Tail:       tail,
+		Follow:     true,
+		Timestamps: true,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, collector.ErrContainerNotFound):
+			writeError(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, collector.ErrLogsUnsupported):
+			writeError(w, http.StatusNotImplemented, err.Error())
+		default:
+			writeError(w, http.StatusBadGateway, err.Error())
+		}
+		return
+	}
+	defer func() {
+		cancel()
+		_ = stream.Close()
+	}()
+
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	type readResult struct {
+		entry collector.LogEntry
+		err   error
+	}
+	results := make(chan readResult, 16)
+	go func() {
+		defer close(results)
+		for {
+			entry, err := stream.Next()
+			select {
+			case results <- readResult{entry: entry, err: err}:
+			case <-streamCtx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	ticker := time.NewTicker(s.heartbeat)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-streamCtx.Done():
+			return
+		case <-ticker.C:
+			if _, err := w.Write(logPingFrame); err != nil {
+				return
+			}
+			flusher.Flush()
+		case res, ok := <-results:
+			if !ok {
+				return
+			}
+			if res.err != nil {
+				if errors.Is(res.err, io.EOF) || streamCtx.Err() != nil {
+					return
+				}
+				b, err := json.Marshal(logErrorFrame{Type: "error", Error: res.err.Error()})
+				if err == nil {
+					_, _ = w.Write(append(b, '\n'))
+					flusher.Flush()
+				}
+				return
+			}
+			b, err := json.Marshal(logLineFrame{
+				Type:   "log",
+				Stream: res.entry.Stream,
+				TS:     res.entry.Timestamp,
+				Text:   res.entry.Text,
+			})
+			if err != nil {
+				continue
+			}
+			if _, err := w.Write(append(b, '\n')); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
 }
 
 func requireSameOrigin(w http.ResponseWriter, r *http.Request) bool {
