@@ -43,6 +43,20 @@ Session cookies are stateless HMAC-SHA256 tokens signed with `DASH_SESSION_SECRE
 
 Rate limiting tracks failed login attempts per direct client IP (`RemoteAddr`) and never trusts `X-Forwarded-For`.
 
+## Live Config Reload
+
+Edits to `config.toml` apply atomically without restarting the container or dropping open SSE streams:
+
+- **Active-tick auto-reload:** While at least one browser tab is connected, `hriz-dash` checks `config.toml` on each poll tick using a SHA-256 content hash (zero disk checks when idle).
+- **UI button:** When controls are unlocked, click **Reload Config** in the header (`POST /api/config/reload`) to reload immediately and see any validation error or restart-required keys.
+- **`SIGHUP` signal:** Run `docker kill -s HUP hriz-dash` to trigger an immediate reload in both writable and read-only modes.
+
+**Hot-reloadable fields:** `groups`, `services` (including `allow_actions`), `mounts`, `network` (`primary_iface`, `vpn_iface`), `server.display_name`, `server.poll_interval_ms`, and `server.self_container`.
+
+**Restart-only fields:** `server.listen`, `server.host_proc`, `server.host_sys`, `server.host_root`, and `server.docker_socket`. Changes to these keys are ignored on reload while all hot-reloadable fields still apply, and the ignored keys are reported in the reload response/logs.
+
+Invalid or unreadable edits never overwrite the active configuration; a sanitized amber warning banner appears in the dashboard until `config.toml` is fixed or reverted. If your editor saves files via atomic rename (`vim`, VS Code, `sed -i`), mount a directory (`./config:/etc/hriz-dash:ro`) instead of a single file so Docker reflects inode replacements inside the container.
+
 ## Development Checks
 
 ```sh

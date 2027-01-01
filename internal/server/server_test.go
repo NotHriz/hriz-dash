@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -23,13 +24,26 @@ import (
 )
 
 type fakeDocker struct {
-	mu           sync.Mutex
-	containers   []collector.ContainerMetrics
-	collectErr   error
-	lastName     string
-	lastAction   string
-	actionErr    error
-	streamLogsFn func(ctx context.Context, name string, opts collector.LogOptions) (*collector.LogStream, error)
+	mu            sync.Mutex
+	containers    []collector.ContainerMetrics
+	collectErr    error
+	lastName      string
+	lastAction    string
+	actionErr     error
+	selfContainer string
+	streamLogsFn  func(ctx context.Context, name string, opts collector.LogOptions) (*collector.LogStream, error)
+}
+
+func (f *fakeDocker) SetSelfContainer(name string) {
+	f.mu.Lock()
+	f.selfContainer = name
+	f.mu.Unlock()
+}
+
+func (f *fakeDocker) SelfContainer() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.selfContainer
 }
 
 func (f *fakeDocker) Collect(context.Context) ([]collector.ContainerMetrics, error) {
@@ -688,4 +702,547 @@ func TestServerContainerLogsConcurrencyKeepaliveAndShutdown(t *testing.T) {
 			t.Fatal("active log stream did not close promptly on srv.Stop()")
 		}
 	}
+}
+
+func newReloadTestServer(t *testing.T, initialTOML, hash, secret string, fd *fakeDocker, logf func(string, ...any)) (*Server, *httptest.Server, string) {
+	t.Helper()
+	dir := t.TempDir()
+	procRoot := filepath.Join(dir, "proc")
+	sysRoot := filepath.Join(dir, "sys")
+	hostRoot := filepath.Join(dir, "root")
+	_ = os.MkdirAll(procRoot, 0o755)
+	_ = os.MkdirAll(sysRoot, 0o755)
+	_ = os.MkdirAll(filepath.Join(hostRoot, "etc"), 0o755)
+	_ = os.WriteFile(filepath.Join(hostRoot, "etc", "hostname"), []byte("fallback-host\n"), 0o644)
+
+	cfgPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte(initialTOML), 0o644); err != nil {
+		t.Fatalf("write initial config: %v", err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+
+	mgr, err := auth.NewManager(hash, secret, auth.Options{})
+	if err != nil {
+		t.Fatalf("auth.NewManager: %v", err)
+	}
+
+	srv := New(Dependencies{
+		Config:     cfg,
+		ConfigPath: cfgPath,
+		Logf:       logf,
+		Host: collector.NewHostCollector(collector.HostOptions{
+			ProcRoot:     procRoot,
+			SysRoot:      sysRoot,
+			HostRoot:     hostRoot,
+			DisplayName:  cfg.Server.DisplayName,
+			PrimaryIface: cfg.Network.PrimaryIface,
+			VPNIface:     cfg.Network.VPNIface,
+		}),
+		Storage: collector.NewStorageCollector(collector.StorageOptions{
+			ProcRoot: procRoot,
+			HostRoot: hostRoot,
+			Mounts:   cfg.Mounts,
+			Statfs: func(string) (collector.FSStats, error) {
+				return collector.FSStats{
+					BlockSize:   4096,
+					TotalBlocks: 1000,
+					FreeBlocks:  500,
+					AvailBlocks: 500,
+				}, nil
+			},
+		}),
+		Docker:    fd,
+		Auth:      mgr,
+		Heartbeat: 50 * time.Millisecond,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		srv.Stop()
+		ts.Close()
+	})
+	return srv, ts, cfgPath
+}
+
+func TestServerConfigReloadEndpointAuthPartialApplyAndValidation(t *testing.T) {
+	initialTOML := `
+groups = ["Media"]
+
+[server]
+listen = ":8080"
+display_name = "node-alpha"
+poll_interval_ms = 5000
+self_container = "hriz-dash"
+
+[[mounts]]
+name = "Root"
+path = "/"
+
+[[services]]
+name = "Jellyfin"
+group = "Media"
+container = "jellyfin"
+port = 8096
+`
+	// Read-only mode -> 503 on POST /api/config/reload.
+	_, tsRO, _ := newReloadTestServer(t, initialTOML, "", "", &fakeDocker{}, nil)
+	reqRO, _ := http.NewRequest(http.MethodPost, tsRO.URL+"/api/config/reload", nil)
+	reqRO.Header.Set("Origin", tsRO.URL)
+	respRO, err := http.DefaultClient.Do(reqRO)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respRO.Body.Close()
+	if respRO.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("read-only reload = %d, want 503", respRO.StatusCode)
+	}
+
+	hash, err := auth.HashPassword("reload-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := auth.GenerateSessionSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := &fakeDocker{
+		containers: []collector.ContainerMetrics{
+			{Name: "jellyfin", State: "running"},
+		},
+	}
+	srv, ts, cfgPath := newReloadTestServer(t, initialTOML, hash, secret, fd, nil)
+	cookie := loginTestCookie(t, ts.URL, "reload-pass")
+
+	postReload := func(origin string, ck *http.Cookie) *http.Response {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/config/reload", nil)
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		if ck != nil {
+			req.AddCookie(ck)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /api/config/reload: %v", err)
+		}
+		return resp
+	}
+
+	// Cross-origin -> 403.
+	r := postReload("http://evil.test", cookie)
+	r.Body.Close()
+	if r.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin reload = %d, want 403", r.StatusCode)
+	}
+
+	// Unauthenticated -> 401.
+	r = postReload(ts.URL, nil)
+	r.Body.Close()
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthed reload = %d, want 401", r.StatusCode)
+	}
+
+	// Subscribe to SSE (5s interval) to confirm POST /api/config/reload triggers immediate push.
+	subCh, unsub := srv.Hub().Subscribe()
+	defer unsub()
+	select {
+	case <-subCh:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out waiting for initial SSE frame")
+	}
+
+	// Update hot-reloadable fields including allow_actions = false and self_container.
+	updatedTOML := `
+groups = ["Apps"]
+
+[server]
+listen = ":8080"
+display_name = "node-beta"
+poll_interval_ms = 600
+self_container = "dash-v2"
+
+[[mounts]]
+name = "Root"
+path = "/"
+
+[[mounts]]
+name = "Data"
+path = "/mnt/data"
+
+[[services]]
+name = "Jellyfin"
+group = "Apps"
+container = "jellyfin"
+port = 8096
+allow_actions = false
+`
+	if err := os.WriteFile(cfgPath, []byte(updatedTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r = postReload(ts.URL, cookie)
+	var body reloadResponse
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		r.Body.Close()
+		t.Fatalf("decode reload response: %v", err)
+	}
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK || body.Status != "ok" || !body.Changed || len(body.RestartRequired) != 0 {
+		t.Fatalf("reload response = (status=%d, %+v), want 200 changed=true restart_required=empty", r.StatusCode, body)
+	}
+	if got := fd.SelfContainer(); got != "dash-v2" {
+		t.Errorf("docker SelfContainer = %q, want dash-v2", got)
+	}
+
+	// Immediate SSE push must arrive well before the 5s initial interval.
+	select {
+	case msg := <-subCh:
+		var snap Snapshot
+		if err := json.Unmarshal(msg.Data, &snap); err != nil {
+			t.Fatalf("unmarshal pushed snapshot: %v", err)
+		}
+		if snap.Host.Hostname != "node-beta" {
+			t.Errorf("pushed Hostname = %q, want node-beta", snap.Host.Hostname)
+		}
+		if len(snap.Mounts) != 2 {
+			t.Errorf("pushed Mounts len = %d, want 2", len(snap.Mounts))
+		}
+		if len(snap.Groups) != 1 || snap.Groups[0] != "Apps" {
+			t.Errorf("pushed Groups = %v, want [Apps]", snap.Groups)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected immediate SSE snapshot push after POST /api/config/reload")
+	}
+
+	// Toggling allow_actions = false takes effect immediately on container action requests.
+	actReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/containers/jellyfin/restart", nil)
+	actReq.Header.Set("Origin", ts.URL)
+	actReq.AddCookie(cookie)
+	actResp, err := http.DefaultClient.Do(actReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actResp.Body.Close()
+	if actResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("action after allow_actions=false reload = %d, want 403", actResp.StatusCode)
+	}
+
+	// Partial apply: modifying restart-only server.listen + hot-reloadable display_name.
+	partialTOML := strings.Replace(updatedTOML, `listen = ":8080"`, `listen = ":9999"`, 1)
+	partialTOML = strings.Replace(partialTOML, `display_name = "node-beta"`, `display_name = "node-gamma"`, 1)
+	if err := os.WriteFile(cfgPath, []byte(partialTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r = postReload(ts.URL, cookie)
+	var partialBody reloadResponse
+	_ = json.NewDecoder(r.Body).Decode(&partialBody)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("partial reload = %d, want 200", r.StatusCode)
+	}
+	if strings.Join(partialBody.RestartRequired, ",") != "server.listen" {
+		t.Fatalf("RestartRequired = %v, want [server.listen]", partialBody.RestartRequired)
+	}
+	srv.cfgMu.RLock()
+	activeListen := srv.cfg.Server.Listen
+	activeDisplay := srv.cfg.Server.DisplayName
+	srv.cfgMu.RUnlock()
+	if activeListen != ":8080" || activeDisplay != "node-gamma" {
+		t.Errorf("partial apply got listen=%q display=%q, want (:8080, node-gamma)", activeListen, activeDisplay)
+	}
+
+	// Invalid TOML -> 400, preserves last valid config, sets sanitized config_error.
+	if err := os.WriteFile(cfgPath, []byte("[server]\nunknown_key = 123\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = postReload(ts.URL, cookie)
+	var errBody map[string]string
+	_ = json.NewDecoder(r.Body).Decode(&errBody)
+	r.Body.Close()
+	if r.StatusCode != http.StatusBadRequest || !strings.Contains(errBody["error"], "unknown_key") {
+		t.Fatalf("invalid reload = (%d, %+v), want 400 mentioning unknown_key", r.StatusCode, errBody)
+	}
+
+	// Status snapshot still reflects node-gamma and includes sanitized config_error.
+	statusResp, err := http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snap Snapshot
+	_ = json.NewDecoder(statusResp.Body).Decode(&snap)
+	statusResp.Body.Close()
+	if snap.Host.Hostname != "node-gamma" {
+		t.Errorf("invalid reload mutated hostname to %q, want node-gamma", snap.Host.Hostname)
+	}
+	if snap.ConfigError != configReloadWarning {
+		t.Errorf("ConfigError = %q, want %q", snap.ConfigError, configReloadWarning)
+	}
+
+	// Restoring valid config clears config_error.
+	if err := os.WriteFile(cfgPath, []byte(updatedTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r = postReload(ts.URL, cookie)
+	r.Body.Close()
+	if r.StatusCode != http.StatusOK {
+		t.Fatalf("recovery reload = %d, want 200", r.StatusCode)
+	}
+	statusResp, err = http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap = Snapshot{}
+	_ = json.NewDecoder(statusResp.Body).Decode(&snap)
+	statusResp.Body.Close()
+	if snap.ConfigError != "" {
+		t.Errorf("expected ConfigError to clear after valid reload, got %q", snap.ConfigError)
+	}
+}
+
+func TestServerLazyAutoReloadIdleActiveErrorsAndTransientMissing(t *testing.T) {
+	initialTOML := `
+[server]
+display_name = "host-1"
+poll_interval_ms = 500
+`
+	var logMu sync.Mutex
+	var logs []string
+	captureLog := func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+	logCount := func(substr string) int {
+		logMu.Lock()
+		defer logMu.Unlock()
+		n := 0
+		for _, line := range logs {
+			if strings.Contains(line, substr) {
+				n++
+			}
+		}
+		return n
+	}
+
+	srv, ts, cfgPath := newReloadTestServer(t, initialTOML, "", "", &fakeDocker{}, captureLog)
+	// Speed up hub interval for fast test execution (bypasses 500ms TOML floor).
+	srv.Hub().SetInterval(25 * time.Millisecond)
+
+	// 1. Idle (0 subscribers): corrupting config.toml must produce zero logs and zero state change.
+	if err := os.WriteFile(cfgPath, []byte("[server]\nbroken = [[\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if n := logCount("config auto-reload"); n != 0 {
+		t.Fatalf("expected 0 auto-reload logs while idle, got %d", n)
+	}
+	resp, err := http.Get(ts.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var idleSnap Snapshot
+	_ = json.NewDecoder(resp.Body).Decode(&idleSnap)
+	resp.Body.Close()
+	if idleSnap.Host.Hostname != "host-1" || idleSnap.ConfigError != "" {
+		t.Fatalf("idle edit should not affect state: hostname=%q config_error=%q", idleSnap.Host.Hostname, idleSnap.ConfigError)
+	}
+
+	// Restore valid file before subscribing.
+	if err := os.WriteFile(cfgPath, []byte(initialTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Active (1 subscriber): same-length, same-second edit detected via SHA-256 hash.
+	subCh, unsub := srv.Hub().Subscribe()
+	defer unsub()
+
+	waitForSnap := func(pred func(Snapshot, []byte) bool, desc string) Snapshot {
+		t.Helper()
+		deadline := time.After(time.Second)
+		for {
+			select {
+			case msg := <-subCh:
+				if msg.Keepalive {
+					continue
+				}
+				var s Snapshot
+				if err := json.Unmarshal(msg.Data, &s); err == nil && pred(s, msg.Data) {
+					return s
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s", desc)
+			}
+		}
+	}
+
+	waitForSnap(func(s Snapshot, _ []byte) bool {
+		return s.Host.Hostname == "host-1"
+	}, "initial host-1 snapshot")
+
+	// Same byte length as initialTOML ("host-1" -> "host-2").
+	sameLenTOML := strings.Replace(initialTOML, "host-1", "host-2", 1)
+	if len(sameLenTOML) != len(initialTOML) {
+		t.Fatalf("test setup error: lengths differ (%d vs %d)", len(sameLenTOML), len(initialTOML))
+	}
+	if err := os.WriteFile(cfgPath, []byte(sameLenTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Keep fast test interval after reload resets to 500ms.
+	waitForSnap(func(s Snapshot, _ []byte) bool {
+		return s.Host.Hostname == "host-2"
+	}, "same-length edit host-2")
+	srv.Hub().SetInterval(25 * time.Millisecond)
+
+	// 3. Invalid edit during active SSE: sanitized config_error, last valid config preserved, logged once.
+	secretSnippet := "super_secret_bad_key"
+	if err := os.WriteFile(cfgPath, []byte("[server]\n"+secretSnippet+" = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnap(func(s Snapshot, raw []byte) bool {
+		if s.ConfigError == "" {
+			return false
+		}
+		if s.Host.Hostname != "host-2" {
+			t.Errorf("expected last valid host-2 preserved, got %q", s.Host.Hostname)
+		}
+		rawStr := string(raw)
+		if strings.Contains(rawStr, cfgPath) || strings.Contains(rawStr, secretSnippet) {
+			t.Errorf("config_error leaked path or TOML content: %s", rawStr)
+		}
+		return s.ConfigError == configReloadWarning
+	}, "sanitized config_error banner")
+
+	// Wait across multiple ticks and verify validation failure was logged only once.
+	time.Sleep(100 * time.Millisecond)
+	if got := logCount("failed (validation)"); got != 1 {
+		t.Errorf("expected validation failure logged once (deduplicated), got %d", got)
+	}
+
+	// Reverting to last valid bytes clears config_error automatically.
+	if err := os.WriteFile(cfgPath, []byte(sameLenTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnap(func(s Snapshot, _ []byte) bool {
+		return s.ConfigError == "" && s.Host.Hostname == "host-2"
+	}, "config_error cleared on revert")
+
+	// 4. Transient missing file: no panic, preserves last valid config, recovers when restored.
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnap(func(s Snapshot, _ []byte) bool {
+		return s.ConfigError == configReloadWarning && s.Host.Hostname == "host-2"
+	}, "transient missing file warning")
+
+	recoveredTOML := strings.Replace(initialTOML, "host-1", "host-3", 1)
+	if err := os.WriteFile(cfgPath, []byte(recoveredTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnap(func(s Snapshot, _ []byte) bool {
+		return s.ConfigError == "" && s.Host.Hostname == "host-3"
+	}, "recovery after transient missing file")
+}
+
+func TestServerConcurrentReloadTicksAndActionsRace(t *testing.T) {
+	tomlA := `
+[server]
+display_name = "race-a"
+poll_interval_ms = 500
+[[services]]
+name = "App"
+container = "jellyfin"
+allow_actions = true
+`
+	tomlB := `
+[server]
+display_name = "race-b"
+poll_interval_ms = 500
+[[services]]
+name = "App"
+container = "jellyfin"
+allow_actions = false
+`
+	hash, err := auth.HashPassword("race-pass")
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret, err := auth.GenerateSessionSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := &fakeDocker{
+		containers: []collector.ContainerMetrics{
+			{Name: "jellyfin", State: "running"},
+		},
+	}
+	srv, ts, cfgPath := newReloadTestServer(t, tomlA, hash, secret, fd, func(string, ...any) {})
+	srv.Hub().SetInterval(15 * time.Millisecond)
+	cookie := loginTestCookie(t, ts.URL, "race-pass")
+
+	subCh, unsub := srv.Hub().Subscribe()
+	defer unsub()
+
+	stopDrain := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case <-stopDrain:
+				return
+			case _, ok := <-subCh:
+				if !ok {
+					return
+				}
+			}
+		}
+	}()
+	defer close(stopDrain)
+
+	var wg sync.WaitGroup
+	// Writer + ReloadConfig goroutine.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if i%2 == 0 {
+				_ = os.WriteFile(cfgPath, []byte(tomlB), 0o644)
+			} else {
+				_ = os.WriteFile(cfgPath, []byte(tomlA), 0o644)
+			}
+			_, _ = srv.ReloadConfig()
+		}
+	}()
+
+	// Concurrent GET /api/status goroutine.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			resp, err := http.Get(ts.URL + "/api/status")
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}
+	}()
+
+	// Concurrent POST /api/containers/jellyfin/restart goroutine.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/containers/jellyfin/restart", nil)
+			req.Header.Set("Origin", ts.URL)
+			req.AddCookie(cookie)
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+		}
+	}()
+
+	wg.Wait()
 }

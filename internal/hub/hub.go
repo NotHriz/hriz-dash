@@ -16,15 +16,17 @@ type Message struct {
 // When zero clients are connected, the collector ticker is stopped completely.
 type Hub struct {
 	collect   func(ctx context.Context) []byte
-	interval  time.Duration
 	heartbeat time.Duration
 
-	mu      sync.Mutex
-	subs    map[chan Message]struct{}
-	latest  []byte
-	cancel  context.CancelFunc
-	done    chan struct{}
-	stopped bool
+	mu            sync.Mutex
+	interval      time.Duration
+	subs          map[chan Message]struct{}
+	latest        []byte
+	cancel        context.CancelFunc
+	done          chan struct{}
+	runIntervalCh chan time.Duration
+	runTriggerCh  chan struct{}
+	stopped       bool
 }
 
 // New creates a Hub that polls collect every interval while at least one client is subscribed.
@@ -50,6 +52,44 @@ func (h *Hub) SubscriberCount() int {
 	return len(h.subs)
 }
 
+// SetInterval updates the polling interval without disconnecting active SSE subscribers.
+// Non-positive durations and unchanged intervals are ignored.
+func (h *Hub) SetInterval(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if d == h.interval {
+		return
+	}
+	h.interval = d
+	if h.runIntervalCh != nil {
+		select {
+		case <-h.runIntervalCh:
+		default:
+		}
+		select {
+		case h.runIntervalCh <- d:
+		default:
+		}
+	}
+}
+
+// TriggerNow schedules an immediate snapshot broadcast when at least one subscriber is connected.
+// When idle (zero subscribers) or stopped, it is a no-op to preserve zero idle polling.
+func (h *Hub) TriggerNow() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopped || h.cancel == nil || len(h.subs) == 0 || h.runTriggerCh == nil {
+		return
+	}
+	select {
+	case h.runTriggerCh <- struct{}{}:
+	default:
+	}
+}
+
 // Subscribe registers a new client channel and starts polling if this is the first subscriber.
 // The caller MUST invoke the returned unsubscribe function when the client disconnects.
 func (h *Hub) Subscribe() (<-chan Message, func()) {
@@ -65,9 +105,14 @@ func (h *Hub) Subscribe() (<-chan Message, func()) {
 	if len(h.subs) == 1 {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan struct{})
+		intervalCh := make(chan time.Duration, 1)
+		triggerCh := make(chan struct{}, 1)
+		curInterval := h.interval
 		h.cancel = cancel
 		h.done = done
-		go h.run(ctx, done)
+		h.runIntervalCh = intervalCh
+		h.runTriggerCh = triggerCh
+		go h.run(ctx, done, curInterval, intervalCh, triggerCh)
 	} else if len(h.latest) > 0 {
 		select {
 		case ch <- Message{Data: h.latest}:
@@ -91,6 +136,8 @@ func (h *Hub) Subscribe() (<-chan Message, func()) {
 				done = h.done
 				h.cancel = nil
 				h.done = nil
+				h.runIntervalCh = nil
+				h.runTriggerCh = nil
 				h.latest = nil
 			}
 			h.mu.Unlock()
@@ -117,6 +164,8 @@ func (h *Hub) Stop() {
 	done := h.done
 	h.cancel = nil
 	h.done = nil
+	h.runIntervalCh = nil
+	h.runTriggerCh = nil
 	h.latest = nil
 	h.mu.Unlock()
 
@@ -126,13 +175,13 @@ func (h *Hub) Stop() {
 	}
 }
 
-func (h *Hub) run(ctx context.Context, done chan struct{}) {
+func (h *Hub) run(ctx context.Context, done chan struct{}, curInterval time.Duration, intervalCh <-chan time.Duration, triggerCh <-chan struct{}) {
 	defer close(done)
 
 	// Send an initial snapshot immediately on 0 -> 1 transition.
 	h.tick(ctx)
 
-	ticker := time.NewTicker(h.interval)
+	ticker := time.NewTicker(curInterval)
 	defer ticker.Stop()
 
 	hbTicker := time.NewTicker(h.heartbeat)
@@ -142,6 +191,12 @@ func (h *Hub) run(ctx context.Context, done chan struct{}) {
 		select {
 		case <-ctx.Done():
 			return
+		case newInterval := <-intervalCh:
+			curInterval = newInterval
+			ticker.Reset(curInterval)
+		case <-triggerCh:
+			h.tick(ctx)
+			ticker.Reset(curInterval)
 		case <-ticker.C:
 			h.tick(ctx)
 		case <-hbTicker.C:

@@ -792,6 +792,11 @@ h1 {
   color: #fca5a5;
 }
 
+.toast-warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fcd34d;
+}
+
 @media (max-width: 1080px) {
   .stats,
   .grid {
@@ -812,6 +817,11 @@ h1 {
 
   .header-actions {
     width: 100%;
+  }
+
+  .header-actions .btn {
+    flex: 1 1 0;
+    min-width: 0;
   }
 
   .btn {

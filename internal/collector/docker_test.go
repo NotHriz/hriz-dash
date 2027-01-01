@@ -271,3 +271,58 @@ func TestDockerClientDegradedOnUnreachableSocketAndSlowStats(t *testing.T) {
 		t.Fatalf("expected slow container with StatsOK=false, got %+v", list)
 	}
 }
+
+func TestDockerClientSetSelfContainerAndRaceSafe(t *testing.T) {
+	t.Setenv("DASH_SELF_CONTAINER", "env-self")
+
+	dc := NewDockerClient(DockerOptions{
+		Hostname:      "nonhex-host",
+		SelfContainer: "initial-self",
+		MountInfoPath: filepath.Join(t.TempDir(), "missing"),
+	})
+
+	const otherID = "0000000000000000000000000000000000000000000000000000000000000001"
+	if !dc.IsSelf(otherID, "initial-self") {
+		t.Fatal("expected initial-self to match Layer 3")
+	}
+	if dc.IsSelf(otherID, "new-self") {
+		t.Fatal("did not expect new-self to match before SetSelfContainer")
+	}
+
+	// Update Layer 3 name (with leading slash & whitespace).
+	dc.SetSelfContainer(" /new-self ")
+	if dc.IsSelf(otherID, "initial-self") {
+		t.Error("old self_container name should no longer match")
+	}
+	if !dc.IsSelf(otherID, "new-self") {
+		t.Error("expected new-self to match after SetSelfContainer")
+	}
+
+	// Clearing self_container falls back to DASH_SELF_CONTAINER env.
+	dc.SetSelfContainer("")
+	if dc.IsSelf(otherID, "new-self") {
+		t.Error("new-self should no longer match after clearing")
+	}
+	if !dc.IsSelf(otherID, "env-self") {
+		t.Error("expected fallback to DASH_SELF_CONTAINER when SetSelfContainer(\"\") is called")
+	}
+
+	// Concurrent SetSelfContainer + IsSelf under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				if j%2 == 0 {
+					dc.SetSelfContainer("self-a")
+				} else {
+					dc.SetSelfContainer("")
+				}
+				_ = dc.IsSelf(otherID, "self-a")
+				_ = dc.IsSelf(otherID, "env-self")
+			}
+		}()
+	}
+	wg.Wait()
+}

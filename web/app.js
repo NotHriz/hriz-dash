@@ -9,6 +9,7 @@
     snap: null,
     authenticated: false,
     readOnly: true,
+    reloadingConfig: false,
     pendingActions: new Set(),
     confirmTarget: null,
     toastTimer: null,
@@ -83,10 +84,13 @@
     }
   }
 
-  function showToast(msg, isError) {
+  function showToast(msg, variant) {
     const t = el("toast");
+    const isError = variant === true || variant === "error";
+    const isWarn = variant === "warn";
     t.textContent = msg;
-    t.classList.toggle("toast-error", Boolean(isError));
+    t.classList.toggle("toast-error", isError);
+    t.classList.toggle("toast-warn", isWarn);
     t.hidden = false;
     if (typeof t.showPopover === "function") {
       try {
@@ -116,6 +120,12 @@
 
   function updateAuthButton() {
     const btn = el("auth-btn");
+    const reloadBtn = el("reload-cfg-btn");
+    if (reloadBtn) {
+      reloadBtn.hidden = state.readOnly || !state.authenticated;
+      reloadBtn.disabled = state.reloadingConfig;
+      reloadBtn.textContent = state.reloadingConfig ? "Reloading..." : "Reload Config";
+    }
     if (state.readOnly) {
       btn.hidden = true;
       return;
@@ -178,6 +188,14 @@
       banner.hidden = false;
     } else {
       banner.hidden = true;
+    }
+
+    const cfgBanner = el("config-banner");
+    if (snap.config_error) {
+      cfgBanner.textContent = snap.config_error;
+      cfgBanner.hidden = false;
+    } else {
+      cfgBanner.hidden = true;
     }
 
     const db = el("docker-banner");
@@ -1001,6 +1019,42 @@
   }
 
   // Wire events
+  el("reload-cfg-btn").addEventListener("click", async () => {
+    if (state.reloadingConfig) return;
+    state.reloadingConfig = true;
+    updateAuthButton();
+    try {
+      const resp = await fetch("/api/config/reload", {
+        method: "POST",
+        credentials: "same-origin",
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.status === 401) {
+        closeLogsModal();
+        state.authenticated = false;
+        updateAuthButton();
+        if (state.snap) renderServices(state.snap);
+        showToast("Session expired. Unlock controls to continue.", "error");
+        return;
+      }
+      if (!resp.ok) {
+        showToast(data.error || ("Config reload failed (HTTP " + resp.status + ")"), "error");
+        return;
+      }
+      const restartKeys = Array.isArray(data.restart_required) ? data.restart_required : [];
+      if (restartKeys.length > 0) {
+        showToast("Config reloaded — restart required for: " + restartKeys.join(", "), "warn");
+      } else {
+        showToast("Config reloaded", false);
+      }
+    } catch (_) {
+      showToast("Network error reloading config", "error");
+    } finally {
+      state.reloadingConfig = false;
+      updateAuthButton();
+    }
+  });
+
   el("auth-btn").addEventListener("click", async () => {
     if (state.authenticated) {
       closeLogsModal();

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -73,11 +74,20 @@ func NewStorageCollector(opts StorageOptions) *StorageCollector {
 	return &StorageCollector{
 		procRoot: procRoot,
 		hostRoot: hostRoot,
-		mounts:   opts.Mounts,
+		mounts:   slices.Clone(opts.Mounts),
 		statfs:   fn,
 		timeout:  timeout,
 		inflight: make(map[string]bool),
 	}
+}
+
+// SetMounts atomically replaces the configured mount list without disturbing any
+// in-flight hung-mount guards.
+func (sc *StorageCollector) SetMounts(mounts []config.MountConfig) {
+	cloned := slices.Clone(mounts)
+	sc.mu.Lock()
+	sc.mounts = cloned
+	sc.mu.Unlock()
 }
 
 func linuxStatfs(targetPath string) (FSStats, error) {
@@ -99,13 +109,17 @@ func linuxStatfs(targetPath string) (FSStats, error) {
 
 // Collect checks mount presence and samples disk usage for each configured mount.
 func (sc *StorageCollector) Collect() []MountMetrics {
-	if len(sc.mounts) == 0 {
+	sc.mu.Lock()
+	mounts := sc.mounts
+	sc.mu.Unlock()
+
+	if len(mounts) == 0 {
 		return nil
 	}
 	mountSet, mountsErr := sc.readMountPoints()
 
-	out := make([]MountMetrics, 0, len(sc.mounts))
-	for _, m := range sc.mounts {
+	out := make([]MountMetrics, 0, len(mounts))
+	for _, m := range mounts {
 		cleanHostPath := path.Clean(m.Path)
 		item := MountMetrics{
 			Name:         m.Name,

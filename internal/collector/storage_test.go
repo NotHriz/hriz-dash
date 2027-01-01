@@ -4,6 +4,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -149,4 +150,105 @@ func TestStorageCollectorTimeoutOnHungDrive(t *testing.T) {
 	if len(got) != 1 || got[0].Mounted || got[0].Error == "" {
 		t.Fatalf("expected Mounted=false with timeout error, got %+v", got)
 	}
+}
+
+func TestStorageCollectorSetMountsPreservesInflightAndRaceSafe(t *testing.T) {
+	dir := t.TempDir()
+	procRoot := filepath.Join(dir, "proc")
+	hostRoot := filepath.Join(dir, "hostroot")
+	if err := os.MkdirAll(hostRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	writeFixture(t, procRoot, "1/mounts",
+		"/dev/sda2 / ext4 rw 0 0\n"+
+			"/dev/sdb1 /mnt/hung ext4 rw 0 0\n"+
+			"/dev/sdc1 /mnt/extra ext4 rw 0 0\n")
+
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+
+	var mu sync.Mutex
+	hungCalls := 0
+
+	hungTarget := filepath.Join(hostRoot, "mnt", "hung")
+	sc := NewStorageCollector(StorageOptions{
+		ProcRoot: procRoot,
+		HostRoot: hostRoot,
+		Mounts: []config.MountConfig{
+			{Name: "Hung", Path: "/mnt/hung", RequireMount: true},
+		},
+		Statfs: func(target string) (FSStats, error) {
+			if target == hungTarget {
+				mu.Lock()
+				hungCalls++
+				mu.Unlock()
+				<-blockCh
+				return FSStats{}, nil
+			}
+			return FSStats{
+				BlockSize:   4096,
+				TotalBlocks: 1000,
+				FreeBlocks:  600,
+				AvailBlocks: 600,
+			}, nil
+		},
+		Timeout: 30 * time.Millisecond,
+	})
+
+	// First Collect triggers the hung statfs and marks hungTarget inflight.
+	first := sc.Collect()
+	if len(first) != 1 || first[0].Mounted || first[0].Error == "" {
+		t.Fatalf("expected hung mount timeout, got %+v", first)
+	}
+
+	// Reload mounts to include /mnt/hung AND /mnt/extra.
+	sc.SetMounts([]config.MountConfig{
+		{Name: "Hung", Path: "/mnt/hung", RequireMount: true},
+		{Name: "Extra", Path: "/mnt/extra", RequireMount: true},
+	})
+
+	// Second Collect must still see /mnt/hung guarded by inflight (no second statfs call)
+	// while /mnt/extra succeeds immediately.
+	second := sc.Collect()
+	if len(second) != 2 {
+		t.Fatalf("len(second) = %d, want 2", len(second))
+	}
+	if second[0].Mounted || !strings.Contains(second[0].Error, "still in progress") {
+		t.Errorf("expected hung mount to remain inflight-guarded, got %+v", second[0])
+	}
+	if !second[1].Mounted || second[1].Name != "Extra" {
+		t.Errorf("expected Extra mount to be active after SetMounts, got %+v", second[1])
+	}
+
+	mu.Lock()
+	gotHungCalls := hungCalls
+	mu.Unlock()
+	if gotHungCalls != 1 {
+		t.Errorf("hung mount statfs called %d times, want 1", gotHungCalls)
+	}
+
+	// Concurrent SetMounts + Collect under -race using non-blocking mounts.
+	sc.SetMounts([]config.MountConfig{{Name: "Root", Path: "/", RequireMount: false}})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 25; j++ {
+				if j%2 == 0 {
+					sc.SetMounts([]config.MountConfig{
+						{Name: "Root", Path: "/", RequireMount: false},
+						{Name: "Extra", Path: "/mnt/extra", RequireMount: true},
+					})
+				} else {
+					sc.SetMounts([]config.MountConfig{
+						{Name: "Root", Path: "/", RequireMount: false},
+					})
+				}
+				_ = sc.Collect()
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -136,3 +136,116 @@ func TestHubStopClosesActiveSubscribers(t *testing.T) {
 		}
 	}
 }
+
+func TestHubLiveSetIntervalWithoutDroppingClients(t *testing.T) {
+	var ticks atomic.Int32
+	h := New(func(ctx context.Context) []byte {
+		ticks.Add(1)
+		return []byte(`{"tick":true}`)
+	}, 500*time.Millisecond, time.Second)
+	defer h.Stop()
+
+	ch, unsub := h.Subscribe()
+	defer unsub()
+
+	// Drain initial snapshot.
+	select {
+	case msg, open := <-ch:
+		if !open || msg.Keepalive {
+			t.Fatalf("unexpected initial message: open=%v msg=%+v", open, msg)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("timed out waiting for initial snapshot")
+	}
+
+	// Speed up polling live without closing the subscriber channel.
+	h.SetInterval(20 * time.Millisecond)
+
+	received := 0
+	deadline := time.After(300 * time.Millisecond)
+	for received < 3 {
+		select {
+		case msg, open := <-ch:
+			if !open {
+				t.Fatal("subscriber channel closed on SetInterval")
+			}
+			if !msg.Keepalive {
+				received++
+			}
+		case <-deadline:
+			t.Fatalf("expected faster ticks after SetInterval(20ms), got only %d frames", received)
+		}
+	}
+}
+
+func TestHubTriggerNowActiveAndIdle(t *testing.T) {
+	var ticks atomic.Int32
+	h := New(func(ctx context.Context) []byte {
+		ticks.Add(1)
+		return []byte(`{"v":1}`)
+	}, 5*time.Second, time.Second)
+	defer h.Stop()
+
+	// Idle TriggerNow must be a complete no-op.
+	h.TriggerNow()
+	time.Sleep(40 * time.Millisecond)
+	if got := ticks.Load(); got != 0 {
+		t.Fatalf("expected 0 collect calls when TriggerNow is called while idle, got %d", got)
+	}
+
+	// With an active subscriber on a long 5s interval, TriggerNow pushes promptly.
+	ch, unsub := h.Subscribe()
+	defer unsub()
+
+	select {
+	case <-ch:
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("timed out waiting for initial snapshot")
+	}
+
+	before := ticks.Load()
+	h.TriggerNow()
+
+	select {
+	case msg, open := <-ch:
+		if !open || msg.Keepalive {
+			t.Fatalf("unexpected triggered message: open=%v msg=%+v", open, msg)
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatal("timed out waiting for TriggerNow snapshot")
+	}
+	if got := ticks.Load(); got <= before {
+		t.Fatalf("expected collect count to advance after TriggerNow: %d -> %d", before, got)
+	}
+}
+
+func TestHubSetIntervalWhileIdleAppliesOnSubscribe(t *testing.T) {
+	h := New(func(ctx context.Context) []byte {
+		return []byte(`{"ok":true}`)
+	}, 5*time.Second, time.Second)
+	defer h.Stop()
+
+	// Non-positive interval is ignored; 20ms applies when next subscriber joins.
+	h.SetInterval(0)
+	h.SetInterval(-10 * time.Millisecond)
+	h.SetInterval(20 * time.Millisecond)
+
+	ch, unsub := h.Subscribe()
+	defer unsub()
+
+	received := 0
+	deadline := time.After(300 * time.Millisecond)
+	for received < 3 {
+		select {
+		case msg, open := <-ch:
+			if !open {
+				t.Fatal("subscriber channel closed unexpectedly")
+			}
+			if !msg.Keepalive {
+				received++
+			}
+		case <-deadline:
+			t.Fatalf("expected 20ms interval set while idle to apply on subscribe, got %d frames", received)
+		}
+	}
+}

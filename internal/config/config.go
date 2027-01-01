@@ -93,16 +93,24 @@ func Load(filePath string) (*Config, error) {
 	return Parse(data)
 }
 
+const (
+	defaultListen       = ":8080"
+	defaultHostProc     = "/host/proc"
+	defaultHostSys      = "/host/sys"
+	defaultHostRoot     = "/host/root"
+	defaultDockerSocket = "/var/run/docker.sock"
+)
+
 // Parse decodes and validates TOML configuration bytes.
 func Parse(data []byte) (*Config, error) {
 	cfg := &Config{
 		Server: ServerConfig{
-			Listen:         ":8080",
+			Listen:         defaultListen,
 			PollIntervalMS: 2500,
-			HostProc:       "/host/proc",
-			HostSys:        "/host/sys",
-			HostRoot:       "/host/root",
-			DockerSocket:   "/var/run/docker.sock",
+			HostProc:       defaultHostProc,
+			HostSys:        defaultHostSys,
+			HostRoot:       defaultHostRoot,
+			DockerSocket:   defaultDockerSocket,
 		},
 	}
 
@@ -120,26 +128,64 @@ func Parse(data []byte) (*Config, error) {
 	return cfg, nil
 }
 
-func (c *Config) validateAndNormalize() error {
-	c.Server.Listen = strings.TrimSpace(c.Server.Listen)
-	if c.Server.Listen == "" {
-		c.Server.Listen = ":8080"
+func normalizeOrDefault(val, fallback string) string {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return fallback
 	}
+	return val
+}
+
+// ApplyRestartOnlyFrom enforces immutability of restart-only server settings by reverting any
+// modified restart-only fields on c back to base's normalized values. It returns the changed
+// dotted TOML key names in deterministic order (or nil if none changed or base is nil).
+func (c *Config) ApplyRestartOnlyFrom(base *Config) []string {
+	if c == nil || base == nil {
+		return nil
+	}
+
+	type fieldCheck struct {
+		key      string
+		cur      *string
+		baseVal  string
+		fallback string
+	}
+
+	checks := []fieldCheck{
+		{key: "server.listen", cur: &c.Server.Listen, baseVal: base.Server.Listen, fallback: defaultListen},
+		{key: "server.host_proc", cur: &c.Server.HostProc, baseVal: base.Server.HostProc, fallback: defaultHostProc},
+		{key: "server.host_sys", cur: &c.Server.HostSys, baseVal: base.Server.HostSys, fallback: defaultHostSys},
+		{key: "server.host_root", cur: &c.Server.HostRoot, baseVal: base.Server.HostRoot, fallback: defaultHostRoot},
+		{key: "server.docker_socket", cur: &c.Server.DockerSocket, baseVal: base.Server.DockerSocket, fallback: defaultDockerSocket},
+	}
+
+	var changed []string
+	for _, fc := range checks {
+		want := normalizeOrDefault(fc.baseVal, fc.fallback)
+		got := normalizeOrDefault(*fc.cur, fc.fallback)
+		if got != want {
+			*fc.cur = want
+			changed = append(changed, fc.key)
+		} else {
+			*fc.cur = want
+		}
+	}
+	return changed
+}
+
+func (c *Config) validateAndNormalize() error {
+	c.Server.Listen = normalizeOrDefault(c.Server.Listen, defaultListen)
+	c.Server.DisplayName = strings.TrimSpace(c.Server.DisplayName)
+	c.Server.SelfContainer = strings.TrimPrefix(strings.TrimSpace(c.Server.SelfContainer), "/")
 	if c.Server.PollIntervalMS < 500 {
 		return fmt.Errorf("server.poll_interval_ms must be >= 500 (got %d)", c.Server.PollIntervalMS)
 	}
-	if strings.TrimSpace(c.Server.HostProc) == "" {
-		c.Server.HostProc = "/host/proc"
-	}
-	if strings.TrimSpace(c.Server.HostSys) == "" {
-		c.Server.HostSys = "/host/sys"
-	}
-	if strings.TrimSpace(c.Server.HostRoot) == "" {
-		c.Server.HostRoot = "/host/root"
-	}
-	if strings.TrimSpace(c.Server.DockerSocket) == "" {
-		c.Server.DockerSocket = "/var/run/docker.sock"
-	}
+	c.Server.HostProc = normalizeOrDefault(c.Server.HostProc, defaultHostProc)
+	c.Server.HostSys = normalizeOrDefault(c.Server.HostSys, defaultHostSys)
+	c.Server.HostRoot = normalizeOrDefault(c.Server.HostRoot, defaultHostRoot)
+	c.Server.DockerSocket = normalizeOrDefault(c.Server.DockerSocket, defaultDockerSocket)
+	c.Network.PrimaryIface = strings.TrimSpace(c.Network.PrimaryIface)
+	c.Network.VPNIface = strings.TrimSpace(c.Network.VPNIface)
 
 	mountPaths := make(map[string]bool, len(c.Mounts))
 	for i := range c.Mounts {
