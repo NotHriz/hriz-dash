@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -43,6 +45,7 @@ func readAllLogEntries(t *testing.T, stream *LogStream) []LogEntry {
 func TestDockerClientStreamLogsMultiplexedAndSelfAllowed(t *testing.T) {
 	idSelf := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
+	var queryMu sync.Mutex
 	var gotQuery string
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1.44/containers/json", func(w http.ResponseWriter, r *http.Request) {
@@ -51,7 +54,9 @@ func TestDockerClientStreamLogsMultiplexedAndSelfAllowed(t *testing.T) {
 		})
 	})
 	mux.HandleFunc("/v1.44/containers/"+idSelf+"/logs", func(w http.ResponseWriter, r *http.Request) {
+		queryMu.Lock()
 		gotQuery = r.URL.RawQuery
+		queryMu.Unlock()
 		w.Header().Set("Content-Type", "application/vnd.docker.multiplexed-stream")
 		// Zero-length frame should be ignored cleanly.
 		_, _ = w.Write(makeDockerFrame(1, ""))
@@ -85,10 +90,13 @@ func TestDockerClientStreamLogsMultiplexedAndSelfAllowed(t *testing.T) {
 	}
 	defer stream.Close()
 
-	if !strings.Contains(gotQuery, "stdout=1") || !strings.Contains(gotQuery, "stderr=1") ||
-		!strings.Contains(gotQuery, "follow=1") || !strings.Contains(gotQuery, "timestamps=1") ||
-		!strings.Contains(gotQuery, "tail=100") {
-		t.Errorf("unexpected Docker logs query: %q", gotQuery)
+	queryMu.Lock()
+	q := gotQuery
+	queryMu.Unlock()
+	if !strings.Contains(q, "stdout=1") || !strings.Contains(q, "stderr=1") ||
+		!strings.Contains(q, "follow=1") || !strings.Contains(q, "timestamps=1") ||
+		!strings.Contains(q, "tail=100") {
+		t.Errorf("unexpected Docker logs query: %q", q)
 	}
 
 	entries := readAllLogEntries(t, stream)
@@ -112,7 +120,7 @@ func TestDockerClientStreamLogsRawTTYAndInspectFallback(t *testing.T) {
 	idRaw := "1111111111111111111111111111111111111111111111111111111111111111"
 	idFallback := "2222222222222222222222222222222222222222222222222222222222222222"
 
-	inspectCalled := false
+	var inspectCalled atomic.Bool
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1.44/containers/json", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode([]dockerContainerJSON{
@@ -130,7 +138,7 @@ func TestDockerClientStreamLogsRawTTYAndInspectFallback(t *testing.T) {
 		_, _ = w.Write([]byte("fallback tty output\r\n"))
 	})
 	mux.HandleFunc("/v1.44/containers/"+idFallback+"/json", func(w http.ResponseWriter, r *http.Request) {
-		inspectCalled = true
+		inspectCalled.Store(true)
 		_, _ = w.Write([]byte(`{"Config":{"Tty":true}}`))
 	})
 
@@ -159,7 +167,7 @@ func TestDockerClientStreamLogsRawTTYAndInspectFallback(t *testing.T) {
 	}
 	defer s2.Close()
 	got2 := readAllLogEntries(t, s2)
-	if !inspectCalled {
+	if !inspectCalled.Load() {
 		t.Error("expected inspect fallback to be called for ambiguous Content-Type")
 	}
 	if len(got2) != 1 || got2[0].Text != "fallback tty output" || got2[0].Stream != "stdout" {

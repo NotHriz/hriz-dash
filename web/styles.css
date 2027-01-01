@@ -646,27 +646,26 @@ h1 {
 }
 
 .logs-filter-wrap {
-  position: relative;
   display: flex;
   align-items: center;
+  gap: 8px;
   flex: 1 1 200px;
   min-width: 160px;
 }
 
 .logs-filter {
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 34px;
   padding: 5px 10px;
   font-size: 13px;
 }
 
 .logs-match-count {
-  position: absolute;
-  right: 10px;
   font-size: 11px;
   color: var(--text-muted);
-  pointer-events: none;
-  background: var(--bg);
-  padding-left: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .logs-actions {
@@ -776,8 +775,8 @@ h1 {
 /* Toast */
 .toast {
   position: fixed;
-  right: 20px;
-  bottom: 20px;
+  inset: auto 20px 20px auto;
+  margin: 0;
   z-index: 50;
   background: var(--surface-ctrl);
   border: 1px solid var(--border-strong);
@@ -869,9 +868,7 @@ h1 {
   }
 
   .toast {
-    left: 16px;
-    right: 16px;
-    bottom: 16px;
+    inset: auto 16px 16px 16px;
   }
 }
 

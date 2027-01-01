@@ -21,6 +21,7 @@
     controller: null,
     lines: [],
     pausedQueue: [],
+    connected: false,
     paused: false,
     ended: false,
     errored: false,
@@ -87,8 +88,24 @@
     t.textContent = msg;
     t.classList.toggle("toast-error", Boolean(isError));
     t.hidden = false;
+    if (typeof t.showPopover === "function") {
+      try {
+        t.showPopover();
+      } catch (_) {
+        // Ignore if already open or unsupported in current context.
+      }
+    }
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => { t.hidden = true; }, 3200);
+    state.toastTimer = setTimeout(() => {
+      if (typeof t.hidePopover === "function") {
+        try {
+          t.hidePopover();
+        } catch (_) {
+          // Ignore if already closed.
+        }
+      }
+      t.hidden = true;
+    }, 3200);
   }
 
   function setStreamState(kind, label) {
@@ -676,6 +693,13 @@
     out.scrollTop = out.scrollHeight;
   }
 
+  function syncLogsScrollPin() {
+    const out = el("logs-output");
+    const nearBottom = out.scrollHeight - out.scrollTop - out.clientHeight <= 24;
+    logsState.autoScroll = nearBottom;
+    el("logs-jump-bottom").hidden = nearBottom;
+  }
+
   function renderAllLogRows() {
     const out = el("logs-output");
     out.textContent = "";
@@ -691,6 +715,7 @@
     if (logsState.autoScroll) {
       scrollLogsToBottom();
     }
+    syncLogsScrollPin();
   }
 
   function appendLogEntry(entry) {
@@ -814,10 +839,14 @@
     logsState.controller = controller;
     logsState.lines = [];
     logsState.pausedQueue = [];
+    logsState.connected = false;
+    logsState.paused = false;
     logsState.ended = false;
     logsState.errored = false;
     logsState.autoScroll = true;
 
+    el("logs-pause").textContent = "Pause";
+    el("logs-pause").setAttribute("aria-pressed", "false");
     el("logs-output").textContent = "";
     el("logs-jump-bottom").hidden = true;
     el("logs-empty").hidden = true;
@@ -857,6 +886,7 @@
         return;
       }
 
+      logsState.connected = true;
       setLogsStatus(logsState.paused ? "paused" : "live", logsState.paused ? "Paused" : "Live");
       updateLogsEmptyAndMatches();
 
@@ -884,11 +914,17 @@
         while ((nlIdx = remainder.indexOf("\n")) !== -1) {
           const rawLine = remainder.slice(0, nlIdx);
           remainder = remainder.slice(nlIdx + 1);
-          if (!processLogFrame(rawLine)) return;
+          if (!processLogFrame(rawLine)) {
+            abortLogStream();
+            return;
+          }
         }
       }
 
-      if (!processLogFrame(remainder)) return;
+      if (!processLogFrame(remainder)) {
+        abortLogStream();
+        return;
+      }
 
       if (logsState.controller === controller && !logsState.errored) {
         logsState.ended = true;
@@ -918,14 +954,23 @@
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
       } else {
+        const modal = el("logs-modal");
         const ta = document.createElement("textarea");
         ta.value = text;
+        ta.setAttribute("readonly", "");
         ta.style.position = "fixed";
         ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand("copy");
-        document.body.removeChild(ta);
+        modal.appendChild(ta);
+        try {
+          ta.focus();
+          ta.select();
+          if (!document.execCommand("copy")) {
+            throw new Error("copy failed");
+          }
+        } finally {
+          modal.removeChild(ta);
+          el("logs-copy").focus({ preventScroll: true });
+        }
       }
       showToast("Copied " + visible.length + " log line" + (visible.length === 1 ? "" : "s"), false);
     } catch (_) {
@@ -1071,8 +1116,10 @@
         setLogsStatus("ended", "Ended");
       } else if (logsState.paused) {
         setLogsStatus("paused", "Paused");
-      } else {
+      } else if (logsState.connected) {
         setLogsStatus("live", "Live");
+      } else {
+        setLogsStatus("connecting", "Connecting");
       }
     }
   });
@@ -1094,12 +1141,7 @@
 
   el("logs-copy").addEventListener("click", copyVisibleLogs);
 
-  el("logs-output").addEventListener("scroll", () => {
-    const out = el("logs-output");
-    const nearBottom = out.scrollHeight - out.scrollTop - out.clientHeight <= 24;
-    logsState.autoScroll = nearBottom;
-    el("logs-jump-bottom").hidden = nearBottom;
-  });
+  el("logs-output").addEventListener("scroll", syncLogsScrollPin);
 
   el("logs-jump-bottom").addEventListener("click", () => {
     logsState.autoScroll = true;

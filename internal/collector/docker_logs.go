@@ -98,8 +98,9 @@ type LogStream struct {
 	closeOnce sync.Once
 	closeErr  error
 
-	isTTY bool
-	eof   bool
+	isTTY   bool
+	eof     bool
+	readErr error
 
 	header         [8]byte
 	frameRemaining uint32
@@ -157,6 +158,11 @@ func (s *LogStream) Next() (LogEntry, error) {
 			}
 			return LogEntry{}, io.EOF
 		}
+		if s.readErr != nil {
+			err := s.readErr
+			s.readErr = nil
+			return LogEntry{}, err
+		}
 
 		if s.isTTY {
 			n, err := s.body.Read(s.chunkBuf[:])
@@ -171,6 +177,7 @@ func (s *LogStream) Next() (LogEntry, error) {
 					continue
 				}
 				if n > 0 {
+					s.readErr = err
 					continue
 				}
 				return LogEntry{}, err
@@ -215,6 +222,7 @@ func (s *LogStream) Next() (LogEntry, error) {
 				continue
 			}
 			if n > 0 {
+				s.readErr = err
 				continue
 			}
 			return LogEntry{}, err
